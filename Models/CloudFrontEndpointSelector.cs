@@ -28,6 +28,14 @@ namespace LLC_BABEL.Models
 
     public interface ICloudFrontEndpointSelector
     {
+        /// <summary>
+        /// Selects the best reachable IP for one CloudFront endpoint.
+        /// </summary>
+        /// <remarks>
+        /// The selector invokes <paramref name="log"/> and <c>progress.Report</c>
+        /// synchronously under a per-instance serialization lock. Callbacks must
+        /// return promptly and must not re-enter this selector.
+        /// </remarks>
         Task<CloudFrontSelectionResult?> SelectAsync(
             CloudFrontEndpoint endpoint,
             IReadOnlyList<IPAddress> candidates,
@@ -70,6 +78,7 @@ namespace LLC_BABEL.Models
             _requiredFinalSuccesses = Math.Min(2, finalAttempts);
         }
 
+        /// <inheritdoc />
         public async Task<CloudFrontSelectionResult?> SelectAsync(
             CloudFrontEndpoint endpoint,
             IReadOnlyList<IPAddress> candidates,
@@ -88,6 +97,7 @@ namespace LLC_BABEL.Models
                     "Candidates cannot contain null addresses.",
                     nameof(candidates));
             }
+            candidateSnapshot = StableDistinct(candidateSnapshot);
 
             if (candidateSnapshot.Length == 0)
             {
@@ -275,6 +285,13 @@ namespace LLC_BABEL.Models
 
         internal static TimeSpan Median(IReadOnlyList<TimeSpan> sortedLatencies)
         {
+            if (sortedLatencies.Any(elapsed => elapsed < TimeSpan.Zero))
+            {
+                throw new ArgumentOutOfRangeException(
+                    nameof(sortedLatencies),
+                    "Elapsed values cannot be negative.");
+            }
+
             int middle = sortedLatencies.Count / 2;
             if ((sortedLatencies.Count & 1) == 1)
                 return sortedLatencies[middle];
@@ -282,6 +299,19 @@ namespace LLC_BABEL.Models
             long lowerTicks = sortedLatencies[middle - 1].Ticks;
             long upperTicks = sortedLatencies[middle].Ticks;
             return TimeSpan.FromTicks(lowerTicks + ((upperTicks - lowerTicks) / 2));
+        }
+
+        private static IPAddress[] StableDistinct(IReadOnlyList<IPAddress> candidates)
+        {
+            var seen = new HashSet<IPAddress>();
+            var unique = new List<IPAddress>(candidates.Count);
+            foreach (IPAddress candidate in candidates)
+            {
+                if (seen.Add(candidate))
+                    unique.Add(candidate);
+            }
+
+            return unique.ToArray();
         }
 
         private sealed record QualifiedCandidate(IPAddress Ip);
