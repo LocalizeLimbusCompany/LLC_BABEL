@@ -125,6 +125,11 @@ namespace LLC_BABEL.Models
                     ct.ThrowIfCancellationRequested();
                     return resultCollector.CreateResult();
                 }
+                catch (CallbackInvocationException exception)
+                {
+                    exception.RethrowOriginal();
+                    throw;
+                }
                 catch (OperationCanceledException) when (ct.IsCancellationRequested)
                 {
                     throw;
@@ -145,6 +150,11 @@ namespace LLC_BABEL.Models
             {
                 await allEndpoints.ConfigureAwait(false);
             }
+            catch (CallbackInvocationException exception)
+            {
+                exception.RethrowOriginal();
+                throw;
+            }
             catch (OperationCanceledException)
                 when (overallCancellation.IsCancellationRequested)
             {
@@ -154,28 +164,17 @@ namespace LLC_BABEL.Models
             return resultCollector.CreateResult();
         }
 
-        private async Task OptimizeEndpointAsync(
+        private Task OptimizeEndpointAsync(
             CloudFrontEndpoint endpoint,
             Action<string>? log,
             OptimizationProgressTracker progressTracker,
             DeadlineResultCollector resultCollector,
-            CancellationToken ct)
-        {
-            try
-            {
-                await OptimizeEndpointCoreAsync(
-                    endpoint,
-                    log,
-                    progressTracker,
-                    resultCollector,
-                    ct).ConfigureAwait(false);
-            }
-            catch (CallbackInvocationException exception)
-            {
-                exception.RethrowOriginal();
-                throw;
-            }
-        }
+            CancellationToken ct) => OptimizeEndpointCoreAsync(
+                endpoint,
+                log,
+                progressTracker,
+                resultCollector,
+                ct);
 
         private async Task OptimizeEndpointCoreAsync(
             CloudFrontEndpoint endpoint,

@@ -211,6 +211,35 @@ internal static class CloudFrontOptimizationServiceTests
             "progress callback exception");
     }
 
+    public static async Task ProgressCallbackCancellationSurvivesOverallTimeout()
+    {
+        IPAddress apiIp = IPAddress.Parse("198.51.100.85");
+        IPAddress noticeIp = IPAddress.Parse("198.51.100.86");
+        var provider = CreateCandidateProvider(apiIp, noticeIp);
+        var selector = new FakeSelector
+        {
+            Handler = async (endpoint, ct) =>
+            {
+                if (endpoint == CloudFrontEndpoint.Notice)
+                    await Task.Delay(TimeSpan.FromSeconds(5), ct);
+
+                return Selection(endpoint, endpoint == CloudFrontEndpoint.Api
+                    ? apiIp
+                    : noticeIp);
+            },
+        };
+        var service = new CloudFrontOptimizationService(
+            provider,
+            selector,
+            overallTimeout: TimeSpan.FromMilliseconds(50));
+        var progress = new CallbackCancellationProgress(
+            CloudFrontEndpoint.Api.Domain);
+
+        await TestAssert.ThrowsAsync<CallbackCanceledException>(
+            () => service.OptimizeAsync(progress: progress),
+            "progress callback cancellation");
+    }
+
     public static async Task CallerCancellationIsRethrown()
     {
         var provider = CreateCandidateProvider(
@@ -610,5 +639,30 @@ internal static class CloudFrontOptimizationServiceTests
                     "progress callback failure");
             }
         }
+    }
+
+    private sealed class CallbackCancellationProgress :
+        IProgress<CloudFrontOptimizationProgress>
+    {
+        private readonly string _domain;
+        private int _thrown;
+
+        public CallbackCancellationProgress(string domain)
+        {
+            _domain = domain;
+        }
+
+        public void Report(CloudFrontOptimizationProgress value)
+        {
+            if (value.Message.StartsWith(_domain, StringComparison.Ordinal) &&
+                Interlocked.Exchange(ref _thrown, 1) == 0)
+            {
+                throw new CallbackCanceledException();
+            }
+        }
+    }
+
+    private sealed class CallbackCanceledException : OperationCanceledException
+    {
     }
 }
