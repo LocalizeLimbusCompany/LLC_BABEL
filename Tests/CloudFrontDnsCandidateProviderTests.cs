@@ -152,19 +152,17 @@ internal static class CloudFrontDnsCandidateProviderTests
 
     public static async Task TimesOutDelayedSourceAndKeepsOtherResults()
     {
+        var neverCompletes = new TaskCompletionSource<IReadOnlyList<IPAddress>>(
+            TaskCreationOptions.RunContinuationsAsynchronously);
         var provider = new CloudFrontDnsCandidateProvider(
             new ICloudFrontDnsSource[]
             {
                 new DelegateDnsSource(
                     "slow",
-                    async _ =>
-                    {
-                        await Task.Delay(TimeSpan.FromMilliseconds(150));
-                        return Addresses("18.65.25.89");
-                    }),
+                    _ => neverCompletes.Task),
                 new ImmediateDnsSource("fast", "3.167.227.5"),
             },
-            sourceTimeout: TimeSpan.FromMilliseconds(25));
+            sourceTimeout: TimeSpan.FromMilliseconds(75));
 
         IReadOnlyList<IPAddress> actual =
             await provider.GetCandidatesAsync("www.limbuscompanyapi.com");
