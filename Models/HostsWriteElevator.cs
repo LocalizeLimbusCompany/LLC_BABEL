@@ -24,7 +24,7 @@ namespace LLC_BABEL.Models
     /// <summary>
     /// Runs the hosts write directly when possible, or starts this app elevated for that write only.
     /// </summary>
-    public sealed class HostsWriteElevator
+    public sealed class HostsWriteElevator : IHostsWriteService
     {
         private const string HelperCommand = "--llc-babel-write-hosts";
         private const int ErrorCancelled = 1223;
@@ -104,22 +104,43 @@ namespace LLC_BABEL.Models
         }
 
         public async Task<string> UpdateAsync(
-            IReadOnlyList<(CdnTarget Target, string Ip)> blocks,
+            IReadOnlyList<HostMapping> mappings,
             Action<string>? log = null,
             CancellationToken ct = default)
         {
+            IReadOnlyList<HostMapping> normalized = HostsWriter.NormalizeMappings(mappings);
+
             if (!ShouldElevate())
-                return await _hostsWriter.UpdateAsync(blocks, log, ct).ConfigureAwait(false);
+                return await _hostsWriter.UpdateAsync(normalized, log, ct).ConfigureAwait(false);
 
             log?.Invoke("写入系统 hosts 需要管理员权限，正在请求授权…");
             var request = new HostsOperationRequest
             {
                 Operation = HostsOperation.Update,
-                Blocks = blocks
-                    .Select(block => new HostsWriteBlock { Tag = block.Target.Tag, Ip = block.Ip })
+                Blocks = normalized
+                    .Select(ToEntry)
                     .ToList(),
             };
             return await RunElevatedAsync(request, log, ct).ConfigureAwait(false);
+        }
+
+        // Task 5 -> Task 6 source-compatibility bridge for the existing ViewModel caller.
+        public Task<string> UpdateAsync(
+            IReadOnlyList<(CdnTarget Target, string Ip)> blocks,
+            Action<string>? log = null,
+            CancellationToken ct = default)
+        {
+            ArgumentNullException.ThrowIfNull(blocks);
+
+            var mappings = new List<HostMapping>();
+            foreach ((CdnTarget target, string ip) in blocks)
+            {
+                CdnTarget managedTarget = HostsWriter.ResolveManagedTarget(target);
+                foreach (string domain in managedTarget.Domains)
+                    mappings.Add(new HostMapping(managedTarget, domain, ip));
+            }
+
+            return UpdateAsync(mappings, log, ct);
         }
 
         public async Task<string> RestoreBackupAsync(
@@ -226,14 +247,23 @@ namespace LLC_BABEL.Models
                 ?? throw new InvalidOperationException("无法启动管理员写入进程。");
         }
 
-        private static CdnTarget ResolveTarget(string tag)
+        internal static HostsWriteEntry ToEntry(HostMapping mapping)
         {
-            return tag switch
+            HostMapping normalized = HostsWriter.NormalizeMapping(mapping);
+            return new HostsWriteEntry
             {
-                "CF" => CdnTarget.Cloudflare,
-                "AMAZON" => CdnTarget.CloudFront,
-                _ => throw new InvalidOperationException($"未知 hosts 分组：{tag}"),
+                Tag = normalized.Target.Tag,
+                Domain = normalized.Domain,
+                Ip = normalized.Ip,
             };
+        }
+
+        internal static HostMapping FromEntry(HostsWriteEntry entry)
+        {
+            ArgumentNullException.ThrowIfNull(entry);
+
+            CdnTarget target = HostsWriter.ResolveManagedTarget(entry.Tag);
+            return HostsWriter.NormalizeMapping(new HostMapping(target, entry.Domain, entry.Ip));
         }
 
         private static string GetRequestDirectory() =>
@@ -243,9 +273,9 @@ namespace LLC_BABEL.Models
             HostsOperationRequest request,
             List<string> logs)
         {
-            var blocks = request.Blocks.Select(block => (ResolveTarget(block.Tag), block.Ip)).ToList();
+            var mappings = request.Blocks.Select(FromEntry).ToList();
             return await new HostsWriter()
-                .UpdateAsync(blocks, logs.Add, CancellationToken.None)
+                .UpdateAsync(mappings, logs.Add, CancellationToken.None)
                 .ConfigureAwait(false);
         }
 
@@ -335,13 +365,7 @@ namespace LLC_BABEL.Models
         private sealed class HostsOperationRequest
         {
             public HostsOperation Operation { get; set; }
-            public List<HostsWriteBlock> Blocks { get; set; } = new();
-        }
-
-        private sealed class HostsWriteBlock
-        {
-            public string Tag { get; set; } = string.Empty;
-            public string Ip { get; set; } = string.Empty;
+            public List<HostsWriteEntry> Blocks { get; set; } = new();
         }
 
         private sealed class HostsWriteResult
@@ -351,5 +375,14 @@ namespace LLC_BABEL.Models
             public string? ErrorMessage { get; set; }
             public List<string> Logs { get; set; } = new();
         }
+    }
+
+    internal sealed class HostsWriteEntry
+    {
+        public string Tag { get; set; } = string.Empty;
+
+        public string Domain { get; set; } = string.Empty;
+
+        public string Ip { get; set; } = string.Empty;
     }
 }

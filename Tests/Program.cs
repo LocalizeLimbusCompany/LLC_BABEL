@@ -2,6 +2,7 @@ using System;
 using System.Collections.Generic;
 using System.IO;
 using System.Reflection;
+using System.Text;
 using System.Threading;
 using System.Threading.Tasks;
 using Avalonia.Threading;
@@ -100,10 +101,22 @@ await CloudFrontEndpointSelectorTests.ConcurrentSelectionsSerializeSharedProgres
 await CloudFrontEndpointSelectorTests.CallbackExceptionsPropagateInsteadOfBecomingProbeFailures();
 await CloudFrontEndpointSelectorTests.ValidatesConstructorAndInputsWithoutMutatingCandidates();
 MainWindowViewModelTests.AppendLogKeepsRecentEntries();
-await HostsWriterTests.UpdateRemovesMissingManagedTargetBlocks();
-await HostsWriterTests.UpdateDoesNotWriteWhenAllIpsAreBlank();
-await HostsWriterTests.UpdateDoesNotCreateHostsWhenAllIpsAreBlank();
-await HostsWriterTests.UpdateRemovesDuplicateMissingManagedTargetBlocks();
+await HostsWriterTests.UpdateWritesIndependentCloudFrontDomainIps();
+await HostsWriterTests.UpdateRemovesOmittedDomainFromManagedBlock();
+await HostsWriterTests.EmptyMappingsRemoveManagedBlocks();
+await HostsWriterTests.EmptyMappingsWithoutManagedBlocksAreNoOp();
+await HostsWriterTests.RejectsDomainOutsideTargetBeforeDiskMutation();
+await HostsWriterTests.PreservesUnmanagedTextAndOrder();
+await HostsWriterTests.ExistingHostsUpdateCreatesExactBackup();
+await HostsWriterTests.EmptyMappingsDoNotCreateMissingHosts();
+await HostsWriterTests.MappingsCreateMissingHostsWithoutFakeBackup();
+await HostsWriterTests.DuplicatesUseLastValueAndCanonicalDomainOrder();
+await HostsWriterTests.RejectsBlankAndInvalidIpsBeforeDiskMutation();
+await HostsWriterTests.RejectsUnknownTargetBeforeDiskMutation();
+await HostsWriterTests.ForgedTargetCannotExpandManagedDomainWhitelist();
+HostsWriterTests.ServicesImplementContract();
+HostsWriterTests.ElevatedEntriesRoundTrip();
+HostsWriterTests.ElevatedEntryRejectsDomainOutsideResolvedTarget();
 await CloudFrontCandidateSelectorTests.SelectorSkipsUnusableCandidates();
 await CloudFrontCandidateSelectorTests.SelectorStopsAtCandidateLimit();
 await CloudFrontCandidateSelectorTests.SelectorSkipsCandidatesFromFailedCidr();
@@ -137,74 +150,223 @@ internal static class MainWindowViewModelTests
 
 internal static class HostsWriterTests
 {
-    public static async Task UpdateRemovesMissingManagedTargetBlocks()
+    public static async Task UpdateWritesIndependentCloudFrontDomainIps()
     {
-        string hostsPath = Path.Combine(Path.GetTempPath(), $"llc-babel-hosts-{Guid.NewGuid():N}");
-        await File.WriteAllTextAsync(hostsPath, string.Join(Environment.NewLine, new[]
+        string hostsPath = NewHostsPath();
+
+        try
+        {
+            var writer = new HostsWriter(hostsPath);
+
+            string backup = await writer.UpdateAsync(new[]
+            {
+                new HostMapping(CdnTarget.CloudFront, "www.limbuscompanyapi.com", "18.65.25.42"),
+                new HostMapping(CdnTarget.CloudFront, "notice.limbuscompanyapi.com", "3.167.227.5"),
+            });
+
+            string text = await File.ReadAllTextAsync(hostsPath);
+            CloudFrontCandidateSelectorTests.AssertEqual(string.Empty, backup, "new hosts backup path");
+            CloudFrontCandidateSelectorTests.AssertContains(
+                text,
+                "18.65.25.42\twww.limbuscompanyapi.com",
+                "CloudFront www mapping");
+            CloudFrontCandidateSelectorTests.AssertContains(
+                text,
+                "3.167.227.5\tnotice.limbuscompanyapi.com",
+                "CloudFront notice mapping");
+        }
+        finally
+        {
+            Cleanup(hostsPath);
+        }
+    }
+
+    public static async Task UpdateRemovesOmittedDomainFromManagedBlock()
+    {
+        string hostsPath = NewHostsPath();
+        await File.WriteAllTextAsync(hostsPath, string.Join("\r\n", new[]
         {
             "127.0.0.1 localhost",
-            "# START-OF-LLC-BABEL-CF",
-            "1.1.1.1\tdownload.limbuscompanycdn.org",
-            "1.1.1.1\tdownloadcommon.limbuscompanycdn.org",
-            "1.1.1.1\tdownloadfmod.limbuscompanycdn.org",
-            "# END-OF-LLC-BABEL-CF",
-            "# START-OF-LLC-BABEL-AMAZON",
+            CdnTarget.CloudFront.StartMarker,
             "2.2.2.2\twww.limbuscompanyapi.com",
             "2.2.2.2\tnotice.limbuscompanyapi.com",
-            "# END-OF-LLC-BABEL-AMAZON",
+            CdnTarget.CloudFront.EndMarker,
+            string.Empty,
         }));
 
         try
         {
             var writer = new HostsWriter(hostsPath);
 
-            await writer.UpdateAsync(new[] { (CdnTarget.Cloudflare, "203.0.113.10") });
+            await writer.UpdateAsync(new[]
+            {
+                new HostMapping(CdnTarget.CloudFront, "www.limbuscompanyapi.com", "18.65.25.42"),
+            });
 
             string text = await File.ReadAllTextAsync(hostsPath);
-            CloudFrontCandidateSelectorTests.AssertContains(text, "# START-OF-LLC-BABEL-CF", "Cloudflare marker");
-            CloudFrontCandidateSelectorTests.AssertContains(text, "203.0.113.10\tdownload.limbuscompanycdn.org", "Cloudflare domain");
-            CloudFrontCandidateSelectorTests.AssertDoesNotContain(text, "# START-OF-LLC-BABEL-AMAZON", "Amazon marker");
-            CloudFrontCandidateSelectorTests.AssertDoesNotContain(text, "www.limbuscompanyapi.com", "Amazon domain");
+            CloudFrontCandidateSelectorTests.AssertContains(
+                text,
+                "18.65.25.42\twww.limbuscompanyapi.com",
+                "retained www mapping");
+            CloudFrontCandidateSelectorTests.AssertDoesNotContain(
+                text,
+                "notice.limbuscompanyapi.com",
+                "omitted notice mapping");
         }
         finally
         {
-            DeleteIfExists(hostsPath);
-            DeleteIfExists(hostsPath + ".llcbabel.bak");
+            Cleanup(hostsPath);
         }
     }
 
-    public static async Task UpdateDoesNotWriteWhenAllIpsAreBlank()
+    public static async Task EmptyMappingsRemoveManagedBlocks()
     {
-        string hostsPath = Path.Combine(Path.GetTempPath(), $"llc-babel-hosts-{Guid.NewGuid():N}");
-        string original = "127.0.0.1 localhost" + Environment.NewLine;
+        string hostsPath = NewHostsPath();
+        await File.WriteAllTextAsync(hostsPath, string.Join("\r\n", new[]
+        {
+            "127.0.0.1 localhost",
+            CdnTarget.CloudFront.StartMarker,
+            "2.2.2.2\twww.limbuscompanyapi.com",
+            CdnTarget.CloudFront.EndMarker,
+            "192.0.2.10 unmanaged.example",
+        }));
+
+        try
+        {
+            var writer = new HostsWriter(hostsPath);
+
+            string backup = await writer.UpdateAsync(Array.Empty<HostMapping>());
+
+            string text = await File.ReadAllTextAsync(hostsPath);
+            CloudFrontCandidateSelectorTests.AssertEqual(writer.BackupPath, backup, "cleanup backup path");
+            CloudFrontCandidateSelectorTests.AssertDoesNotContain(
+                text,
+                CdnTarget.CloudFront.StartMarker,
+                "removed CloudFront block");
+            CloudFrontCandidateSelectorTests.AssertContains(
+                text,
+                "127.0.0.1 localhost\r\n192.0.2.10 unmanaged.example",
+                "unmanaged lines preserved around removed block");
+        }
+        finally
+        {
+            Cleanup(hostsPath);
+        }
+    }
+
+    public static async Task EmptyMappingsWithoutManagedBlocksAreNoOp()
+    {
+        string hostsPath = NewHostsPath();
+        string backupPath = hostsPath + ".llcbabel.bak";
+        byte[] original = Encoding.UTF8.GetBytes("127.0.0.1 localhost\r\n# unmanaged comment\r\n");
+        byte[] existingBackup = Encoding.UTF8.GetBytes("existing backup must remain unchanged");
+        await File.WriteAllBytesAsync(hostsPath, original);
+        await File.WriteAllBytesAsync(backupPath, existingBackup);
+
+        try
+        {
+            var writer = new HostsWriter(hostsPath);
+
+            string backup = await writer.UpdateAsync(Array.Empty<HostMapping>());
+
+            CloudFrontCandidateSelectorTests.AssertEqual(string.Empty, backup, "no-op backup path");
+            AssertBytesEqual(original, await File.ReadAllBytesAsync(hostsPath), "no-op hosts bytes");
+            AssertBytesEqual(existingBackup, await File.ReadAllBytesAsync(backupPath), "no-op backup bytes");
+        }
+        finally
+        {
+            Cleanup(hostsPath);
+        }
+    }
+
+    public static async Task RejectsDomainOutsideTargetBeforeDiskMutation()
+    {
+        string hostsPath = NewHostsPath();
+        string backupPath = hostsPath + ".llcbabel.bak";
+        byte[] original = Encoding.UTF8.GetBytes("127.0.0.1 localhost\r\n");
+        byte[] existingBackup = Encoding.UTF8.GetBytes("existing backup");
+        await File.WriteAllBytesAsync(hostsPath, original);
+        await File.WriteAllBytesAsync(backupPath, existingBackup);
+
+        try
+        {
+            var writer = new HostsWriter(hostsPath);
+
+            await AssertThrowsAsync<ArgumentException>(
+                () => writer.UpdateAsync(new[]
+                {
+                    new HostMapping(CdnTarget.CloudFront, "download.limbuscompanycdn.org", "18.65.25.42"),
+                }),
+                "foreign domain");
+
+            AssertBytesEqual(original, await File.ReadAllBytesAsync(hostsPath), "invalid domain hosts bytes");
+            AssertBytesEqual(existingBackup, await File.ReadAllBytesAsync(backupPath), "invalid domain backup bytes");
+        }
+        finally
+        {
+            Cleanup(hostsPath);
+        }
+    }
+
+    public static async Task PreservesUnmanagedTextAndOrder()
+    {
+        string hostsPath = NewHostsPath();
+        string original = string.Join("\r\n", new[]
+        {
+            "# header with spacing  ",
+            "127.0.0.1 localhost",
+            CdnTarget.CloudFront.StartMarker,
+            "2.2.2.2\twww.limbuscompanyapi.com",
+            "2.2.2.2\tnotice.limbuscompanyapi.com",
+            CdnTarget.CloudFront.EndMarker,
+            string.Empty,
+            "# middle comment",
+            "192.0.2.10 unmanaged.example",
+            string.Empty,
+        });
         await File.WriteAllTextAsync(hostsPath, original);
 
         try
         {
             var writer = new HostsWriter(hostsPath);
 
-            string backup = await writer.UpdateAsync(new[]
+            await writer.UpdateAsync(new[]
             {
-                (CdnTarget.Cloudflare, ""),
-                (CdnTarget.CloudFront, "   "),
+                new HostMapping(CdnTarget.CloudFront, "notice.limbuscompanyapi.com", "3.167.227.5"),
             });
 
-            string text = await File.ReadAllTextAsync(hostsPath);
-            CloudFrontCandidateSelectorTests.AssertEqual(string.Empty, backup, "backup path");
-            CloudFrontCandidateSelectorTests.AssertEqual(original, text, "hosts content");
-            CloudFrontCandidateSelectorTests.AssertDoesNotContain(text, "[IP]", "placeholder IP");
-            CloudFrontCandidateSelectorTests.AssertEqual(false, File.Exists(hostsPath + ".llcbabel.bak"), "backup created");
+            string expected = string.Join("\r\n", new[]
+            {
+                "# header with spacing  ",
+                "127.0.0.1 localhost",
+                CdnTarget.CloudFront.StartMarker,
+                "3.167.227.5\tnotice.limbuscompanyapi.com",
+                CdnTarget.CloudFront.EndMarker,
+                string.Empty,
+                "# middle comment",
+                "192.0.2.10 unmanaged.example",
+                string.Empty,
+            });
+            CloudFrontCandidateSelectorTests.AssertEqual(
+                expected,
+                await File.ReadAllTextAsync(hostsPath),
+                "unmanaged text and order");
         }
         finally
         {
-            DeleteIfExists(hostsPath);
-            DeleteIfExists(hostsPath + ".llcbabel.bak");
+            Cleanup(hostsPath);
         }
     }
 
-    public static async Task UpdateDoesNotCreateHostsWhenAllIpsAreBlank()
+    public static async Task ExistingHostsUpdateCreatesExactBackup()
     {
-        string hostsPath = Path.Combine(Path.GetTempPath(), $"llc-babel-hosts-{Guid.NewGuid():N}");
+        string hostsPath = NewHostsPath();
+        byte[] preamble = Encoding.UTF8.GetPreamble();
+        byte[] body = Encoding.UTF8.GetBytes("# original\r\n127.0.0.1 localhost\r\n");
+        byte[] original = new byte[preamble.Length + body.Length];
+        Buffer.BlockCopy(preamble, 0, original, 0, preamble.Length);
+        Buffer.BlockCopy(body, 0, original, preamble.Length, body.Length);
+        await File.WriteAllBytesAsync(hostsPath, original);
 
         try
         {
@@ -212,50 +374,256 @@ internal static class HostsWriterTests
 
             string backup = await writer.UpdateAsync(new[]
             {
-                (CdnTarget.Cloudflare, ""),
-                (CdnTarget.CloudFront, "   "),
+                new HostMapping(CdnTarget.CloudFront, "www.limbuscompanyapi.com", "18.65.25.42"),
             });
 
-            CloudFrontCandidateSelectorTests.AssertEqual(string.Empty, backup, "backup path");
-            CloudFrontCandidateSelectorTests.AssertEqual(false, File.Exists(hostsPath), "hosts created");
-            CloudFrontCandidateSelectorTests.AssertEqual(false, File.Exists(hostsPath + ".llcbabel.bak"), "backup created");
+            CloudFrontCandidateSelectorTests.AssertEqual(writer.BackupPath, backup, "existing hosts backup path");
+            AssertBytesEqual(original, await File.ReadAllBytesAsync(backup), "exact pre-update backup bytes");
         }
         finally
         {
-            DeleteIfExists(hostsPath);
-            DeleteIfExists(hostsPath + ".llcbabel.bak");
+            Cleanup(hostsPath);
         }
     }
 
-    public static async Task UpdateRemovesDuplicateMissingManagedTargetBlocks()
+    public static async Task EmptyMappingsDoNotCreateMissingHosts()
     {
-        string hostsPath = Path.Combine(Path.GetTempPath(), $"llc-babel-hosts-{Guid.NewGuid():N}");
-        await File.WriteAllTextAsync(hostsPath, string.Join(Environment.NewLine, new[]
-        {
-            "# START-OF-LLC-BABEL-AMAZON",
-            "2.2.2.2\twww.limbuscompanyapi.com",
-            "# END-OF-LLC-BABEL-AMAZON",
-            "# START-OF-LLC-BABEL-AMAZON",
-            "3.3.3.3\tnotice.limbuscompanyapi.com",
-            "# END-OF-LLC-BABEL-AMAZON",
-        }));
+        string hostsPath = NewHostsPath();
 
         try
         {
             var writer = new HostsWriter(hostsPath);
 
-            await writer.UpdateAsync(new[] { (CdnTarget.Cloudflare, "203.0.113.10") });
+            string backup = await writer.UpdateAsync(Array.Empty<HostMapping>());
 
-            string text = await File.ReadAllTextAsync(hostsPath);
-            CloudFrontCandidateSelectorTests.AssertDoesNotContain(text, "# START-OF-LLC-BABEL-AMAZON", "Amazon marker");
-            CloudFrontCandidateSelectorTests.AssertDoesNotContain(text, "www.limbuscompanyapi.com", "Amazon www domain");
-            CloudFrontCandidateSelectorTests.AssertDoesNotContain(text, "notice.limbuscompanyapi.com", "Amazon notice domain");
+            CloudFrontCandidateSelectorTests.AssertEqual(string.Empty, backup, "missing hosts no-op backup path");
+            CloudFrontCandidateSelectorTests.AssertEqual(false, File.Exists(hostsPath), "missing hosts created");
+            CloudFrontCandidateSelectorTests.AssertEqual(false, File.Exists(writer.BackupPath), "fake backup created");
         }
         finally
         {
-            DeleteIfExists(hostsPath);
-            DeleteIfExists(hostsPath + ".llcbabel.bak");
+            Cleanup(hostsPath);
         }
+    }
+
+    public static async Task MappingsCreateMissingHostsWithoutFakeBackup()
+    {
+        string hostsPath = NewHostsPath();
+
+        try
+        {
+            var writer = new HostsWriter(hostsPath);
+
+            string backup = await writer.UpdateAsync(new[]
+            {
+                new HostMapping(CdnTarget.CloudFront, "www.limbuscompanyapi.com", "18.65.25.42"),
+            });
+
+            CloudFrontCandidateSelectorTests.AssertEqual(string.Empty, backup, "new hosts backup path");
+            CloudFrontCandidateSelectorTests.AssertEqual(true, File.Exists(hostsPath), "new hosts created");
+            CloudFrontCandidateSelectorTests.AssertEqual(false, File.Exists(writer.BackupPath), "fake backup created");
+            CloudFrontCandidateSelectorTests.AssertContains(
+                await File.ReadAllTextAsync(hostsPath),
+                "18.65.25.42\twww.limbuscompanyapi.com",
+                "new hosts mapping");
+        }
+        finally
+        {
+            Cleanup(hostsPath);
+        }
+    }
+
+    public static async Task DuplicatesUseLastValueAndCanonicalDomainOrder()
+    {
+        string hostsPath = NewHostsPath();
+
+        try
+        {
+            var writer = new HostsWriter(hostsPath);
+
+            await writer.UpdateAsync(new[]
+            {
+                new HostMapping(CdnTarget.CloudFront, "NOTICE.LIMBUSCOMPANYAPI.COM", "3.167.227.4"),
+                new HostMapping(CdnTarget.CloudFront, "www.limbuscompanyapi.com", "18.65.25.41"),
+                new HostMapping(CdnTarget.CloudFront, "notice.limbuscompanyapi.com", "3.167.227.5"),
+                new HostMapping(CdnTarget.CloudFront, "WWW.LIMBUSCOMPANYAPI.COM", "18.65.25.42"),
+            });
+
+            string text = await File.ReadAllTextAsync(hostsPath);
+            string expectedBlock = string.Join(Environment.NewLine, new[]
+            {
+                CdnTarget.CloudFront.StartMarker,
+                "18.65.25.42\twww.limbuscompanyapi.com",
+                "3.167.227.5\tnotice.limbuscompanyapi.com",
+                CdnTarget.CloudFront.EndMarker,
+            });
+            CloudFrontCandidateSelectorTests.AssertContains(text, expectedBlock, "canonical domain order");
+            CloudFrontCandidateSelectorTests.AssertDoesNotContain(text, "18.65.25.41", "superseded www IP");
+            CloudFrontCandidateSelectorTests.AssertDoesNotContain(text, "3.167.227.4", "superseded notice IP");
+            CloudFrontCandidateSelectorTests.AssertDoesNotContain(text, "NOTICE.LIMBUSCOMPANYAPI.COM", "non-canonical domain casing");
+        }
+        finally
+        {
+            Cleanup(hostsPath);
+        }
+    }
+
+    public static async Task RejectsBlankAndInvalidIpsBeforeDiskMutation()
+    {
+        await AssertInvalidMappingLeavesDiskUntouched(
+            new HostMapping(CdnTarget.CloudFront, "www.limbuscompanyapi.com", "   "),
+            "blank IP");
+        await AssertInvalidMappingLeavesDiskUntouched(
+            new HostMapping(CdnTarget.CloudFront, "www.limbuscompanyapi.com", "not-an-ip"),
+            "non-IP value");
+    }
+
+    public static async Task RejectsUnknownTargetBeforeDiskMutation()
+    {
+        var unknown = new CdnTarget
+        {
+            Name = "Forged",
+            Tag = "UNKNOWN",
+            Domains = new[] { "www.limbuscompanyapi.com" },
+        };
+
+        await AssertInvalidMappingLeavesDiskUntouched(
+            new HostMapping(unknown, "www.limbuscompanyapi.com", "18.65.25.42"),
+            "unknown target");
+    }
+
+    public static async Task ForgedTargetCannotExpandManagedDomainWhitelist()
+    {
+        var forgedCloudFront = new CdnTarget
+        {
+            Name = "Forged CloudFront",
+            Tag = CdnTarget.CloudFront.Tag,
+            Domains = new[] { "attacker.example" },
+        };
+
+        await AssertInvalidMappingLeavesDiskUntouched(
+            new HostMapping(forgedCloudFront, "attacker.example", "18.65.25.42"),
+            "forged managed target domain");
+    }
+
+    public static void ServicesImplementContract()
+    {
+        var writer = new HostsWriter(NewHostsPath());
+        IHostsWriteService writerService = writer;
+        IHostsWriteService elevatorService = new HostsWriteElevator(writer);
+
+        CloudFrontCandidateSelectorTests.AssertEqual(writer, writerService, "writer service contract");
+        CloudFrontCandidateSelectorTests.AssertEqual(
+            typeof(HostsWriteElevator),
+            elevatorService.GetType(),
+            "elevator service contract");
+    }
+
+    public static void ElevatedEntriesRoundTrip()
+    {
+        var mapping = new HostMapping(
+            CdnTarget.CloudFront,
+            "notice.limbuscompanyapi.com",
+            "3.167.227.5");
+
+        HostsWriteEntry entry = HostsWriteElevator.ToEntry(mapping);
+        HostMapping roundTrip = HostsWriteElevator.FromEntry(entry);
+
+        CloudFrontCandidateSelectorTests.AssertEqual("AMAZON", entry.Tag, "elevated tag");
+        CloudFrontCandidateSelectorTests.AssertEqual(mapping.Domain, entry.Domain, "elevated domain");
+        CloudFrontCandidateSelectorTests.AssertEqual(mapping.Ip, entry.Ip, "elevated IP");
+        CloudFrontCandidateSelectorTests.AssertEqual(CdnTarget.CloudFront, roundTrip.Target, "round-trip target");
+        CloudFrontCandidateSelectorTests.AssertEqual(mapping.Domain, roundTrip.Domain, "round-trip domain");
+        CloudFrontCandidateSelectorTests.AssertEqual(mapping.Ip, roundTrip.Ip, "round-trip IP");
+    }
+
+    public static void ElevatedEntryRejectsDomainOutsideResolvedTarget()
+    {
+        var entry = new HostsWriteEntry
+        {
+            Tag = CdnTarget.CloudFront.Tag,
+            Domain = CdnTarget.Cloudflare.Domains[0],
+            Ip = "18.65.25.42",
+        };
+
+        AssertThrows<ArgumentException>(
+            () => HostsWriteElevator.FromEntry(entry),
+            "elevated foreign domain");
+    }
+
+    private static async Task AssertInvalidMappingLeavesDiskUntouched(HostMapping mapping, string name)
+    {
+        string hostsPath = NewHostsPath();
+        string backupPath = hostsPath + ".llcbabel.bak";
+        byte[] original = Encoding.UTF8.GetBytes("127.0.0.1 localhost\r\n");
+        byte[] existingBackup = Encoding.UTF8.GetBytes("existing backup");
+        await File.WriteAllBytesAsync(hostsPath, original);
+        await File.WriteAllBytesAsync(backupPath, existingBackup);
+
+        try
+        {
+            var writer = new HostsWriter(hostsPath);
+            await AssertThrowsAsync<ArgumentException>(
+                () => writer.UpdateAsync(new[] { mapping }),
+                name);
+            AssertBytesEqual(original, await File.ReadAllBytesAsync(hostsPath), $"{name} hosts bytes");
+            AssertBytesEqual(existingBackup, await File.ReadAllBytesAsync(backupPath), $"{name} backup bytes");
+        }
+        finally
+        {
+            Cleanup(hostsPath);
+        }
+    }
+
+    private static async Task AssertThrowsAsync<TException>(Func<Task> action, string name)
+        where TException : Exception
+    {
+        try
+        {
+            await action();
+        }
+        catch (TException)
+        {
+            return;
+        }
+
+        throw new InvalidOperationException($"{name}: expected {typeof(TException).Name}");
+    }
+
+    private static void AssertThrows<TException>(Action action, string name)
+        where TException : Exception
+    {
+        try
+        {
+            action();
+        }
+        catch (TException)
+        {
+            return;
+        }
+
+        throw new InvalidOperationException($"{name}: expected {typeof(TException).Name}");
+    }
+
+    private static void AssertBytesEqual(IReadOnlyList<byte> expected, IReadOnlyList<byte> actual, string name)
+    {
+        CloudFrontCandidateSelectorTests.AssertEqual(expected.Count, actual.Count, $"{name} length");
+        for (int i = 0; i < expected.Count; i++)
+            CloudFrontCandidateSelectorTests.AssertEqual(expected[i], actual[i], $"{name}[{i}]");
+    }
+
+    private static string NewHostsPath() =>
+        Path.Combine(Path.GetTempPath(), $"llc-babel-hosts-{Guid.NewGuid():N}");
+
+    private static void Cleanup(string hostsPath)
+    {
+        DeleteIfExists(hostsPath);
+        DeleteIfExists(hostsPath + ".llcbabel.bak");
+
+        string directory = Path.GetDirectoryName(hostsPath) ?? Path.GetTempPath();
+        string fileName = Path.GetFileName(hostsPath);
+        foreach (string tempPath in Directory.GetFiles(directory, $".{fileName}.*.tmp"))
+            DeleteIfExists(tempPath);
     }
 
     private static void DeleteIfExists(string path)
