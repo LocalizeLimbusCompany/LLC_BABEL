@@ -1,3 +1,6 @@
+using System;
+using System.Collections.Generic;
+
 namespace LLC_BABEL.Models
 {
     /// <summary>
@@ -11,8 +14,23 @@ namespace LLC_BABEL.Models
         /// <summary>hosts 标记块标识，对应 # START-OF-LLC-BABEL-{Tag} / # END-OF-LLC-BABEL-{Tag}。</summary>
         public required string Tag { get; init; }
 
+        private IReadOnlyList<string> _domains = Array.Empty<string>();
+
         /// <summary>该分组下固定的域名列表。</summary>
-        public required string[] Domains { get; init; }
+        public required IReadOnlyList<string> Domains
+        {
+            get => _domains;
+            init
+            {
+                ArgumentNullException.ThrowIfNull(value);
+
+                var copy = new string[value.Count];
+                for (int i = 0; i < value.Count; i++)
+                    copy[i] = value[i];
+
+                _domains = Array.AsReadOnly(copy);
+            }
+        }
 
         public string StartMarker => $"# START-OF-LLC-BABEL-{Tag}";
         public string EndMarker => $"# END-OF-LLC-BABEL-{Tag}";

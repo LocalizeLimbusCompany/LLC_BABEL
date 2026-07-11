@@ -101,6 +101,8 @@ await CloudFrontEndpointSelectorTests.ConcurrentSelectionsSerializeSharedProgres
 await CloudFrontEndpointSelectorTests.CallbackExceptionsPropagateInsteadOfBecomingProbeFailures();
 await CloudFrontEndpointSelectorTests.ValidatesConstructorAndInputsWithoutMutatingCandidates();
 MainWindowViewModelTests.AppendLogKeepsRecentEntries();
+CdnTargetTests.DomainsDefensivelyCopyInitializerArray();
+CdnTargetTests.ManagedDomainsExposeReadOnlyCollection();
 await HostsWriterTests.UpdateWritesIndependentCloudFrontDomainIps();
 await HostsWriterTests.UpdateRemovesOmittedDomainFromManagedBlock();
 await HostsWriterTests.EmptyMappingsRemoveManagedBlocks();
@@ -145,6 +147,37 @@ internal static class MainWindowViewModelTests
 
         CloudFrontCandidateSelectorTests.AssertEqual(1, vm.Log.Count, "log entry count");
         CloudFrontCandidateSelectorTests.AssertEqual("first log entry", vm.Log[0], "first log entry");
+    }
+}
+
+internal static class CdnTargetTests
+{
+    public static void DomainsDefensivelyCopyInitializerArray()
+    {
+        string[] source = { "original.example" };
+        var target = new CdnTarget
+        {
+            Name = "Test",
+            Tag = "TEST",
+            Domains = source,
+        };
+
+        source[0] = "mutated.example";
+
+        CloudFrontCandidateSelectorTests.AssertEqual(
+            "original.example",
+            target.Domains[0],
+            "defensive domain copy");
+    }
+
+    public static void ManagedDomainsExposeReadOnlyCollection()
+    {
+        var domains = (ICollection<string>)CdnTarget.CloudFront.Domains;
+
+        CloudFrontCandidateSelectorTests.AssertEqual(
+            true,
+            domains.IsReadOnly,
+            "managed domains read-only collection");
     }
 }
 
