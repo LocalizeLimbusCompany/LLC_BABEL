@@ -136,6 +136,11 @@ namespace LLC_BABEL.Models
                     exception.RethrowOriginal();
                     throw;
                 }
+                catch (EndpointCancellationException exception)
+                {
+                    exception.RethrowOriginal();
+                    throw;
+                }
                 catch (OperationCanceledException)
                 {
                     if (!termination.TryGetReason(out TerminationReason reason))
@@ -155,6 +160,11 @@ namespace LLC_BABEL.Models
                 await allEndpoints.ConfigureAwait(false);
             }
             catch (CallbackInvocationException exception)
+            {
+                exception.RethrowOriginal();
+                throw;
+            }
+            catch (EndpointCancellationException exception)
             {
                 exception.RethrowOriginal();
                 throw;
@@ -182,17 +192,28 @@ namespace LLC_BABEL.Models
             return resultCollector.CreateResult();
         }
 
-        private Task OptimizeEndpointAsync(
+        private async Task OptimizeEndpointAsync(
             CloudFrontEndpoint endpoint,
             Action<string>? log,
             OptimizationProgressTracker progressTracker,
             DeadlineResultCollector resultCollector,
-            CancellationToken ct) => OptimizeEndpointCoreAsync(
-                endpoint,
-                log,
-                progressTracker,
-                resultCollector,
-                ct);
+            CancellationToken ct)
+        {
+            try
+            {
+                await OptimizeEndpointCoreAsync(
+                    endpoint,
+                    log,
+                    progressTracker,
+                    resultCollector,
+                    ct).ConfigureAwait(false);
+            }
+            catch (OperationCanceledException exception)
+                when (!ct.IsCancellationRequested)
+            {
+                throw new EndpointCancellationException(exception);
+            }
+        }
 
         private async Task OptimizeEndpointCoreAsync(
             CloudFrontEndpoint endpoint,
@@ -349,6 +370,20 @@ namespace LLC_BABEL.Models
 
             public CallbackInvocationException(Exception original)
                 : base("A CloudFront optimization callback failed.", original)
+            {
+                _original = ExceptionDispatchInfo.Capture(original);
+            }
+
+            public void RethrowOriginal() => _original.Throw();
+        }
+
+        private sealed class EndpointCancellationException : Exception
+        {
+            private readonly ExceptionDispatchInfo _original;
+
+            public EndpointCancellationException(
+                OperationCanceledException original)
+                : base("A CloudFront endpoint canceled independently.", original)
             {
                 _original = ExceptionDispatchInfo.Capture(original);
             }

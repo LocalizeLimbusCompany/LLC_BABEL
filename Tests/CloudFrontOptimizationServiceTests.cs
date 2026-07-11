@@ -265,6 +265,48 @@ internal static class CloudFrontOptimizationServiceTests
             "endpoint cancellation without source");
     }
 
+    public static async Task EndpointCancellationBeforeDeadlineKeepsOriginalException()
+    {
+        var provider = CreateCandidateProvider(
+            IPAddress.Parse("198.51.100.93"),
+            IPAddress.Parse("198.51.100.94"));
+        var expected = new EndpointCanceledException();
+        var selector = new EndpointCancellationThenDeadlineSelector(expected);
+        var service = new CloudFrontOptimizationService(
+            provider,
+            selector,
+            overallTimeout: TimeSpan.FromMilliseconds(50));
+
+        Task<CloudFrontOptimizationResult> optimization = service.OptimizeAsync();
+        try
+        {
+            bool canceledBeforeDeadline = await selector.EndpointCanceled
+                .WaitAsync(TimeSpan.FromSeconds(1));
+            TestAssert.Equal(
+                true,
+                canceledBeforeDeadline,
+                "endpoint canceled before work token");
+            await selector.DeadlineObserved.WaitAsync(TimeSpan.FromSeconds(1));
+        }
+        finally
+        {
+            selector.ReleaseCleanup();
+        }
+
+        try
+        {
+            await optimization;
+        }
+        catch (EndpointCanceledException actual)
+        {
+            TestAssert.Equal(expected, actual, "original endpoint cancellation");
+            return;
+        }
+
+        throw new InvalidOperationException(
+            "endpoint cancellation before deadline: expected original exception");
+    }
+
     public static async Task CallerCancellationRemainsFirstAfterDeadlineDuringCleanup()
     {
         var provider = CreateCandidateProvider(
@@ -846,6 +888,64 @@ internal static class CloudFrontOptimizationServiceTests
         }
 
         public void ReleaseCleanup() => _releaseCleanup.TrySetResult(null);
+    }
+
+    private sealed class EndpointCancellationThenDeadlineSelector :
+        ICloudFrontEndpointSelector
+    {
+        private readonly EndpointCanceledException _exception;
+        private readonly TaskCompletionSource<object?> _noticeStarted = new();
+        private readonly TaskCompletionSource<bool> _endpointCanceled = new(
+            TaskCreationOptions.RunContinuationsAsynchronously);
+        private readonly TaskCompletionSource<object?> _deadlineObserved = new(
+            TaskCreationOptions.RunContinuationsAsynchronously);
+        private readonly TaskCompletionSource<object?> _releaseCleanup = new(
+            TaskCreationOptions.RunContinuationsAsynchronously);
+
+        public EndpointCancellationThenDeadlineSelector(
+            EndpointCanceledException exception)
+        {
+            _exception = exception;
+        }
+
+        public Task<bool> EndpointCanceled => _endpointCanceled.Task;
+
+        public Task DeadlineObserved => _deadlineObserved.Task;
+
+        public async Task<CloudFrontSelectionResult?> SelectAsync(
+            CloudFrontEndpoint endpoint,
+            IReadOnlyList<IPAddress> candidates,
+            Action<string>? log = null,
+            IProgress<CloudFrontSelectionProgress>? progress = null,
+            CancellationToken ct = default)
+        {
+            if (endpoint == CloudFrontEndpoint.Api)
+            {
+                await _noticeStarted.Task;
+                _endpointCanceled.TrySetResult(!ct.IsCancellationRequested);
+                throw _exception;
+            }
+
+            _noticeStarted.TrySetResult(null);
+            await _endpointCanceled.Task;
+            try
+            {
+                await Task.Delay(Timeout.InfiniteTimeSpan, ct);
+                return null;
+            }
+            catch (OperationCanceledException)
+            {
+                _deadlineObserved.TrySetResult(null);
+                await _releaseCleanup.Task;
+                throw;
+            }
+        }
+
+        public void ReleaseCleanup() => _releaseCleanup.TrySetResult(null);
+    }
+
+    private sealed class EndpointCanceledException : OperationCanceledException
+    {
     }
 
     private sealed class ConcurrentProgressSelector :
