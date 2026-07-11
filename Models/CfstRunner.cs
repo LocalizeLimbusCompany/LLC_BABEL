@@ -30,10 +30,18 @@ namespace LLC_BABEL.Models
         public required string Message { get; init; }
     }
 
+    public interface ICfstRunner
+    {
+        Task<CfstResult?> RunCloudflareAsync(
+            Action<string>? log = null,
+            Action<CfstProgress>? progress = null,
+            CancellationToken ct = default);
+    }
+
     /// <summary>
     /// 封装对 cfst.exe (CloudflareSpeedTest) 的调用与结果解析。
     /// </summary>
-    public sealed class CfstRunner
+    public sealed class CfstRunner : ICfstRunner
     {
         private static readonly Regex ProgressRegex = new(@"(?<current>\d+)\s*/\s*(?<total>\d+)", RegexOptions.Compiled);
         private readonly string _cfstDir;

@@ -9,6 +9,8 @@ namespace LLC_BABEL.Views
 {
     public partial class MainWindow : Window
     {
+        private MainWindowViewModel? _subscribedViewModel;
+
         public MainWindow()
         {
             InitializeComponent();
@@ -18,23 +20,29 @@ namespace LLC_BABEL.Views
 
         private void OnDataContextChanged(object? sender, System.EventArgs e)
         {
-            if (DataContext is MainWindowViewModel vm)
-                vm.OptimizationCompletedWithResults += OnOptimizationCompletedWithResultsAsync;
+            if (_subscribedViewModel is not null)
+                _subscribedViewModel.OptimizationCompleted -= OnOptimizationCompletedAsync;
+
+            _subscribedViewModel = DataContext as MainWindowViewModel;
+
+            if (_subscribedViewModel is not null)
+                _subscribedViewModel.OptimizationCompleted += OnOptimizationCompletedAsync;
         }
 
         private void OnClosing(object? sender, WindowClosingEventArgs e)
         {
-            if (DataContext is MainWindowViewModel vm)
+            if (_subscribedViewModel is not null)
             {
-                vm.OptimizationCompletedWithResults -= OnOptimizationCompletedWithResultsAsync;
-                vm.CancelRunningOperation();
+                _subscribedViewModel.OptimizationCompleted -= OnOptimizationCompletedAsync;
+                _subscribedViewModel.CancelRunningOperation();
+                _subscribedViewModel = null;
             }
 
             if (Application.Current?.ApplicationLifetime is IClassicDesktopStyleApplicationLifetime desktop)
                 desktop.ShutdownMode = ShutdownMode.OnMainWindowClose;
         }
 
-        private async Task OnOptimizationCompletedWithResultsAsync()
+        private async Task OnOptimizationCompletedAsync()
         {
             if (DataContext is not MainWindowViewModel vm)
                 return;
@@ -57,7 +65,7 @@ namespace LLC_BABEL.Views
 
             var text = new TextBlock
             {
-                Text = "优选已完成，是否立即写入 hosts？",
+                Text = "优选已完成。应用后，成功域名将写入 hosts，失败域名将清除旧映射并回退 DNS。是否继续？",
                 TextWrapping = Avalonia.Media.TextWrapping.Wrap,
                 Margin = new Thickness(0, 0, 0, 16),
             };

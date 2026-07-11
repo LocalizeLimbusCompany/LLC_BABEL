@@ -43,16 +43,6 @@
         <TextBlock DockPanel.Dock="Top" Text="{CompiledBinding Status}"
                    Margin="0,12,0,8" TextWrapping="Wrap" Foreground="#444"/>
 
-        <!-- 配置项 -->
-        <CheckBox DockPanel.Dock="Top"
-                  IsChecked="{CompiledBinding UseCloudFrontSpecialMeasures}"
-                  Margin="0,0,0,10">
-            <TextBlock Text="启动 CloudFront 特别措施：可以缓解无法获取 CloudFront IP 的情况"
-                       TextWrapping="Wrap"
-                       FontSize="12"
-                       Foreground="#555"/>
-        </CheckBox>
-
         <!-- 结果卡片 -->
         <Grid DockPanel.Dock="Top" ColumnDefinitions="*,*" Margin="0,4,0,12">
             <Border Grid.Column="0" Margin="0,0,6,0" Padding="12"
@@ -70,7 +60,8 @@
                     <TextBlock Text="CloudFront（API）" FontWeight="SemiBold"/>
                     <TextBlock Text="www / notice .limbuscompanyapi.com"
                                FontSize="11" Foreground="#888" TextWrapping="Wrap"/>
-                    <TextBlock Text="{CompiledBinding CloudFrontResult}" FontSize="15" Margin="0,4,0,0"/>
+                    <TextBlock Text="{CompiledBinding CloudFrontResult}" FontSize="15"
+                               Margin="0,4,0,0" TextWrapping="Wrap"/>
                 </StackPanel>
             </Border>
         </Grid>

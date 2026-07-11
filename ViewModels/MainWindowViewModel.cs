@@ -13,22 +13,43 @@ namespace LLC_BABEL.ViewModels
 {
     public partial class MainWindowViewModel : ViewModelBase
     {
-        private readonly CfstRunner _cfst = new();
-        private readonly CloudFrontIpValidator _cloudFrontValidator = new();
-        private readonly HostsWriter _hosts = new();
-        private readonly HostsWriteElevator _hostsElevator;
+        private readonly ICfstRunner _cfst;
+        private readonly ICloudFrontOptimizationService _cloudFrontOptimizer;
+        private readonly IHostsWriteService _hosts;
 
         // 优选出的最优 IP，写入 hosts 时使用。
         private string? _cfIp;
-        private string? _amazonIp;
+        private readonly Dictionary<string, CloudFrontSelectionResult> _cloudFrontSelections =
+            new(StringComparer.OrdinalIgnoreCase);
         private CancellationTokenSource? _operationCts;
 
         public MainWindowViewModel()
         {
-            _hostsElevator = new HostsWriteElevator(_hosts);
+            var hostsWriter = new HostsWriter();
+            _cfst = new CfstRunner();
+            _cloudFrontOptimizer = CloudFrontOptimizationService.CreateDefault();
+            _hosts = new HostsWriteElevator(hostsWriter);
+            HostsPath = hostsWriter.HostsPath;
         }
 
-        public event Func<Task>? OptimizationCompletedWithResults;
+        public MainWindowViewModel(
+            ICfstRunner cfst,
+            ICloudFrontOptimizationService cloudFront,
+            IHostsWriteService hosts,
+            string hostsPath)
+        {
+            ArgumentNullException.ThrowIfNull(cfst);
+            ArgumentNullException.ThrowIfNull(cloudFront);
+            ArgumentNullException.ThrowIfNull(hosts);
+            ArgumentException.ThrowIfNullOrWhiteSpace(hostsPath);
+
+            _cfst = cfst;
+            _cloudFrontOptimizer = cloudFront;
+            _hosts = hosts;
+            HostsPath = hostsPath;
+        }
+
+        public event Func<Task>? OptimizationCompleted;
 
         [ObservableProperty]
         [NotifyCanExecuteChangedFor(nameof(OptimizeCommand))]
@@ -47,7 +68,7 @@ namespace LLC_BABEL.ViewModels
 
         [ObservableProperty]
         [NotifyCanExecuteChangedFor(nameof(WriteHostsCommand))]
-        private bool _hasResults;
+        private bool _hasPendingHostsUpdate;
 
         [ObservableProperty]
         private string _cloudflareResult = "—";
@@ -55,12 +76,9 @@ namespace LLC_BABEL.ViewModels
         [ObservableProperty]
         private string _cloudFrontResult = "—";
 
-        [ObservableProperty]
-        private bool _useCloudFrontSpecialMeasures;
-
         public ObservableCollection<string> Log { get; } = new();
 
-        public string HostsPath => _hosts.HostsPath;
+        public string HostsPath { get; }
 
         private void AppendLog(string message)
         {
@@ -103,13 +121,14 @@ namespace LLC_BABEL.ViewModels
             _operationCts?.Dispose();
             _operationCts = new CancellationTokenSource();
             CancellationToken ct = _operationCts.Token;
-            HasResults = false;
+            HasPendingHostsUpdate = false;
             _cfIp = null;
-            _amazonIp = null;
+            _cloudFrontSelections.Clear();
             CloudflareResult = "测速中…";
             CloudFrontResult = "等待中…";
             SetProgress(0, "准备测速");
             Log.Clear();
+            bool completed = false;
 
             try
             {
@@ -135,82 +154,32 @@ namespace LLC_BABEL.ViewModels
                 }
                 SetProgress(45, "Cloudflare 完成");
 
-                // 2) CloudFront：拉 AWS 段 → 延迟测速
-                SetStatus("正在获取 CloudFront IP 段…");
-                CloudFrontResult = "获取 IP 段中…";
-                SetProgress(48, "正在获取 CloudFront IP 段");
-                AppendLog("=== 开始 CloudFront 延迟测速 ===");
+                SetStatus("正在优选 CloudFront（逐域名验证）…");
+                CloudFrontResult = "优选中…";
+                SetProgress(50, "CloudFront 准备中");
+                AppendLog("=== 开始 CloudFront 逐域名优选 ===");
 
-                var cidrs = await AwsIpRangeFetcher.FetchCloudFrontIpv4Async(AppendLog, ct);
-                if (cidrs.Count == 0)
+                var cloudFrontProgress = new Progress<CloudFrontOptimizationProgress>(progress =>
+                    SetProgress(50 + progress.Percent * 0.45, $"CloudFront {progress.Message}"));
+                CloudFrontOptimizationResult cloudFront = await _cloudFrontOptimizer.OptimizeAsync(
+                    AppendLog,
+                    cloudFrontProgress,
+                    ct);
+                ct.ThrowIfCancellationRequested();
+
+                foreach (CloudFrontEndpoint endpoint in CloudFrontEndpoint.All)
                 {
-                    CloudFrontResult = "未获取到 IP 段";
-                    AppendLog("CloudFront IP 段为空，跳过。");
+                    if (cloudFront.Results.TryGetValue(endpoint.Domain, out CloudFrontSelectionResult? selection))
+                        _cloudFrontSelections[endpoint.Domain] = selection;
                 }
-                else
-                {
-                    SetProgress(50, $"CloudFront IP 段 {cidrs.Count} 个");
-                    string ipFile = await _cfst.WriteIpFileAsync("cloudfront.txt", cidrs, ct);
-                    SetStatus("正在测速 CloudFront（延迟）…");
-                    CloudFrontResult = "测速中…";
-                    CfstResult? cfr = await _cfst.RunCloudFrontAsync(
-                        ipFile,
-                        AppendLog,
-                        progress => SetSegmentProgress(50, 45, "CloudFront", progress),
-                        ct);
 
-                    if (cfr is not null)
-                    {
-                        var cidrMatcher = new Ipv4CidrMatcher(cidrs);
-                        var candidates = CfstRunner.ParseResults(_cfst.LastCloudFrontResultPath!, AppendLog)
-                            .Select(candidate => new CfstResult
-                            {
-                                Ip = candidate.Ip,
-                                SourceCidr = cidrMatcher.FindCidr(candidate.Ip),
-                                AvgLatencyMs = candidate.AvgLatencyMs,
-                                DownloadMbps = candidate.DownloadMbps,
-                                LossRate = candidate.LossRate,
-                            })
-                            .ToList();
-                        AppendLog($"CloudFront 延迟候选 {candidates.Count} 个，开始验证业务域名 HTTPS 可用性。");
-                        if (UseCloudFrontSpecialMeasures)
-                            AppendLog($"CloudFront 特别措施已启用：跳过 {CloudFrontCandidateSelector.MinimumCandidateLatencyMs:F0} ms 以下候选 IP。");
-
-                        CfstResult? usable = await CloudFrontCandidateSelector.SelectFirstUsableAsync(
-                            candidates,
-                            _cloudFrontValidator.IsUsableAsync,
-                            CloudFrontCandidateSelector.DefaultMaxCandidates,
-                            AppendLog,
-                            ct,
-                            filterLowLatency: UseCloudFrontSpecialMeasures);
-
-                        if (usable is not null)
-                        {
-                            _amazonIp = usable.Ip;
-                            CloudFrontResult = $"{usable.Ip}  ({usable.AvgLatencyMs:F0} ms, 已验证)";
-                            AppendLog($"CloudFront 最优可用 IP：{usable.Ip}");
-                        }
-                        else
-                        {
-                            CloudFrontResult = "未测到业务可用 IP";
-                            AppendLog("CloudFront 延迟候选均未通过业务域名 HTTPS 验证。");
-                        }
-                    }
-                    else
-                    {
-                        CloudFrontResult = "未测到可用 IP";
-                        AppendLog("CloudFront 未测到可用 IP。");
-                    }
-                }
+                CloudFrontResult = FormatCloudFrontResult();
                 SetProgress(100, "测速完成");
 
-                HasResults = _cfIp is not null || _amazonIp is not null;
-                AppendLog(HasResults
-                    ? "=== 测速完成：已获得可写入 hosts 的结果 ==="
-                    : "=== 测速完成：未获得可用结果 ===");
-                SetStatus(HasResults
-                    ? "优选完成。可点击「写入 hosts」应用结果。"
-                    : "优选结束，但没有可用结果。");
+                HasPendingHostsUpdate = true;
+                completed = true;
+                AppendLog("=== 优选完成：可应用成功映射并清理失败域名旧映射 ===");
+                SetStatus("优选完成。可点击「写入 hosts」应用结果。");
 
             }
             catch (OperationCanceledException)
@@ -233,11 +202,17 @@ namespace LLC_BABEL.ViewModels
                 }
             }
 
-            if (HasResults && OptimizationCompletedWithResults is not null)
-                await OptimizationCompletedWithResults.Invoke();
+            if (completed && OptimizationCompleted is not null)
+                await OptimizationCompleted.Invoke();
         }
 
-        private bool CanWriteHosts() => !IsBusy && HasResults;
+        private string FormatCloudFrontResult() =>
+            string.Join("\n", CloudFrontEndpoint.All.Select(endpoint =>
+                _cloudFrontSelections.TryGetValue(endpoint.Domain, out CloudFrontSelectionResult? selection)
+                    ? $"{endpoint.Label}：{selection.Ip}（{selection.MedianLatency.TotalMilliseconds:F0} ms）"
+                    : $"{endpoint.Label}：回退 DNS"));
+
+        private bool CanWriteHosts() => !IsBusy && HasPendingHostsUpdate;
 
         private bool CanRestoreHosts() => !IsBusy;
 
@@ -249,24 +224,32 @@ namespace LLC_BABEL.ViewModels
 
         public async Task<bool> ApplyHostsAsync(CancellationToken ct = default)
         {
+            if (!HasPendingHostsUpdate)
+            {
+                SetStatus("没有待应用的 hosts 更新。");
+                return false;
+            }
+
             IsBusy = true;
             try
             {
-                var blocks = new List<(CdnTarget, string)>();
+                var mappings = new List<HostMapping>();
                 if (_cfIp is not null)
-                    blocks.Add((CdnTarget.Cloudflare, _cfIp));
-                if (_amazonIp is not null)
-                    blocks.Add((CdnTarget.CloudFront, _amazonIp));
-
-                if (blocks.Count == 0)
                 {
-                    SetStatus("没有可写入的结果。");
-                    return false;
+                    foreach (string domain in CdnTarget.Cloudflare.Domains)
+                        mappings.Add(new HostMapping(CdnTarget.Cloudflare, domain, _cfIp));
+                }
+
+                foreach (CloudFrontEndpoint endpoint in CloudFrontEndpoint.All)
+                {
+                    if (_cloudFrontSelections.TryGetValue(endpoint.Domain, out CloudFrontSelectionResult? selection))
+                        mappings.Add(new HostMapping(CdnTarget.CloudFront, endpoint.Domain, selection.Ip.ToString()));
                 }
 
                 SetStatus("正在写入 hosts…");
                 AppendLog("=== 写入 hosts ===");
-                string backup = await _hostsElevator.UpdateAsync(blocks, AppendLog, ct);
+                string backup = await _hosts.UpdateAsync(mappings, AppendLog, ct);
+                HasPendingHostsUpdate = false;
                 SetStatus($"已写入 hosts（备份：{backup}）。");
                 return true;
             }
@@ -302,7 +285,7 @@ namespace LLC_BABEL.ViewModels
             {
                 SetStatus("正在还原 hosts…");
                 AppendLog("=== 还原 hosts ===");
-                string backup = await _hostsElevator.RestoreBackupAsync(AppendLog, CancellationToken.None);
+                string backup = await _hosts.RestoreBackupAsync(AppendLog, CancellationToken.None);
                 SetStatus($"已从备份还原 hosts（备份：{backup}）。");
             }
             catch (HostsWriteElevationCanceledException)
