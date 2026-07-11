@@ -63,6 +63,8 @@ namespace LLC_BABEL.Models
             IPAddress ip,
             CancellationToken ct = default)
         {
+            ValidateEndpoint(endpoint);
+
             var stopwatch = Stopwatch.StartNew();
             using var deadlineCts = new CancellationTokenSource();
             deadlineCts.CancelAfter(_timeout);
@@ -91,11 +93,19 @@ namespace LLC_BABEL.Models
                     response.Elapsed,
                     response.StatusCode,
                     failure,
-                    ValidationErrorMessage(failure));
+                    ErrorMessageForFailure(failure));
             }
             catch (OperationCanceledException) when (ct.IsCancellationRequested)
             {
                 throw;
+            }
+            catch (OperationCanceledException) when (deadlineCts.IsCancellationRequested)
+            {
+                return FailedResult(
+                    endpoint,
+                    ip,
+                    stopwatch.Elapsed,
+                    CloudFrontProbeFailure.Timeout);
             }
             catch (OperationCanceledException)
             {
@@ -103,49 +113,26 @@ namespace LLC_BABEL.Models
                     endpoint,
                     ip,
                     stopwatch.Elapsed,
-                    CloudFrontProbeFailure.Timeout,
-                    "The endpoint probe timed out.");
+                    CloudFrontProbeFailure.Canceled);
             }
             catch (CloudFrontTransportException exception)
             {
                 ct.ThrowIfCancellationRequested();
-                if (deadlineCts.IsCancellationRequested)
-                {
-                    return FailedResult(
-                        endpoint,
-                        ip,
-                        stopwatch.Elapsed,
-                        CloudFrontProbeFailure.Timeout,
-                        "The endpoint probe timed out.");
-                }
-
                 return FailedResult(
                     endpoint,
                     ip,
                     stopwatch.Elapsed,
-                    exception.Failure,
-                    exception.Message);
+                    exception.Failure);
             }
             catch (Exception exception) when (TryClassifyTransportFailure(exception, out _))
             {
                 ct.ThrowIfCancellationRequested();
-                if (deadlineCts.IsCancellationRequested)
-                {
-                    return FailedResult(
-                        endpoint,
-                        ip,
-                        stopwatch.Elapsed,
-                        CloudFrontProbeFailure.Timeout,
-                        "The endpoint probe timed out.");
-                }
-
                 TryClassifyTransportFailure(exception, out CloudFrontProbeFailure failure);
                 return FailedResult(
                     endpoint,
                     ip,
                     stopwatch.Elapsed,
-                    failure,
-                    exception.Message);
+                    failure);
             }
         }
 
@@ -155,6 +142,8 @@ namespace LLC_BABEL.Models
             bool hasApiGatewayHeader,
             string body)
         {
+            ValidateEndpoint(endpoint);
+
             bool isNotice = string.Equals(
                 endpoint.Domain,
                 CloudFrontEndpoint.Notice.Domain,
@@ -182,6 +171,33 @@ namespace LLC_BABEL.Models
                 : CloudFrontProbeFailure.BusinessContent;
         }
 
+        private static void ValidateEndpoint(CloudFrontEndpoint endpoint)
+        {
+            ArgumentNullException.ThrowIfNull(endpoint);
+
+            Uri? probeUri = endpoint.ProbeUri;
+            bool supportedDomain = string.Equals(
+                    endpoint.Domain,
+                    CloudFrontEndpoint.Api.Domain,
+                    StringComparison.OrdinalIgnoreCase)
+                || string.Equals(
+                    endpoint.Domain,
+                    CloudFrontEndpoint.Notice.Domain,
+                    StringComparison.OrdinalIgnoreCase);
+            bool validProbeUri = probeUri is not null
+                && probeUri.IsAbsoluteUri
+                && string.Equals(probeUri.Scheme, Uri.UriSchemeHttps, StringComparison.OrdinalIgnoreCase)
+                && string.IsNullOrEmpty(probeUri.UserInfo)
+                && string.Equals(probeUri.IdnHost, endpoint.Domain, StringComparison.OrdinalIgnoreCase);
+
+            if (!supportedDomain || !validProbeUri)
+            {
+                throw new ArgumentException(
+                    "Endpoint must identify a supported HTTPS CloudFront domain.",
+                    nameof(endpoint));
+            }
+        }
+
         internal static bool TryClassifyTransportFailure(
             Exception exception,
             out CloudFrontProbeFailure failure)
@@ -198,7 +214,8 @@ namespace LLC_BABEL.Models
                 return true;
             }
 
-            if (exception is HttpRequestException or IOException)
+            if (ContainsException<HttpRequestException>(exception)
+                || ContainsException<IOException>(exception))
             {
                 failure = CloudFrontProbeFailure.Network;
                 return true;
@@ -211,21 +228,29 @@ namespace LLC_BABEL.Models
         private static bool ContainsException<TException>(Exception exception)
             where TException : Exception
         {
-            for (Exception? current = exception; current is not null; current = current.InnerException)
+            if (exception is TException)
+                return true;
+
+            if (exception is AggregateException aggregateException)
             {
-                if (current is TException)
-                    return true;
+                foreach (Exception innerException in aggregateException.InnerExceptions)
+                {
+                    if (ContainsException<TException>(innerException))
+                        return true;
+                }
+
+                return false;
             }
 
-            return false;
+            return exception.InnerException is not null
+                && ContainsException<TException>(exception.InnerException);
         }
 
         private static CloudFrontProbeResult FailedResult(
             CloudFrontEndpoint endpoint,
             IPAddress ip,
             TimeSpan elapsed,
-            CloudFrontProbeFailure failure,
-            string errorMessage) =>
+            CloudFrontProbeFailure failure) =>
             new(
                 endpoint,
                 ip,
@@ -233,17 +258,27 @@ namespace LLC_BABEL.Models
                 elapsed,
                 StatusCode: null,
                 failure,
-                errorMessage);
+                ErrorMessageForFailure(failure));
 
-        private static string? ValidationErrorMessage(CloudFrontProbeFailure failure) =>
+        private static string? ErrorMessageForFailure(CloudFrontProbeFailure failure) =>
             failure switch
             {
                 CloudFrontProbeFailure.None => null,
+                CloudFrontProbeFailure.Connection =>
+                    "Connection to the endpoint failed.",
+                CloudFrontProbeFailure.Timeout =>
+                    "The endpoint probe timed out.",
+                CloudFrontProbeFailure.Tls =>
+                    "TLS negotiation or certificate validation failed.",
                 CloudFrontProbeFailure.HttpStatus =>
                     "The endpoint returned an unacceptable HTTP status.",
                 CloudFrontProbeFailure.BusinessContent =>
                     "The endpoint response did not contain the required validation signals.",
-                _ => "The endpoint response could not be validated.",
+                CloudFrontProbeFailure.Canceled =>
+                    "The endpoint probe was canceled.",
+                CloudFrontProbeFailure.Network =>
+                    "The endpoint probe failed due to a network error.",
+                _ => "The endpoint probe failed.",
             };
     }
 
@@ -277,6 +312,7 @@ namespace LLC_BABEL.Models
 
                 string body = await ReadRequiredBodyAsync(
                     endpoint,
+                    (int)response.StatusCode,
                     response.Content,
                     ct).ConfigureAwait(false);
                 stopwatch.Stop();
@@ -315,13 +351,16 @@ namespace LLC_BABEL.Models
 
         internal static async Task<string> ReadRequiredBodyAsync(
             CloudFrontEndpoint endpoint,
+            int statusCode,
             HttpContent content,
             CancellationToken ct)
         {
-            if (!string.Equals(
-                endpoint.Domain,
-                CloudFrontEndpoint.Notice.Domain,
-                StringComparison.OrdinalIgnoreCase))
+            bool shouldReadNoticeBody = statusCode == 200
+                && string.Equals(
+                    endpoint.Domain,
+                    CloudFrontEndpoint.Notice.Domain,
+                    StringComparison.OrdinalIgnoreCase);
+            if (!shouldReadNoticeBody)
             {
                 return string.Empty;
             }

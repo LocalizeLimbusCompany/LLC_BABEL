@@ -15,7 +15,7 @@ namespace LLC_BABEL.Models
             new("notice", "notice.limbuscompanyapi.com", new Uri("https://notice.limbuscompanyapi.com/"));
 
         public static IReadOnlyList<CloudFrontEndpoint> All { get; } =
-            new[] { Api, Notice };
+            Array.AsReadOnly(new[] { Api, Notice });
     }
 
     public enum CloudFrontProbeFailure

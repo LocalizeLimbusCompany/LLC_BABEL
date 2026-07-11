@@ -1,4 +1,5 @@
 using System;
+using System.Collections.Generic;
 using System.IO;
 using System.Net;
 using System.Net.Http;
@@ -23,6 +24,30 @@ internal static class CloudFrontEndpointProbeTests
             body: "{\"latestUpdateDate\":\"x\",\"noticeDetailList\":[]}");
 
         TestAssert.Equal(CloudFrontProbeFailure.None, failure, "notice failure");
+    }
+
+    public static void EndpointDefinitionsCannotBeReplaced()
+    {
+        var endpoints = (IList<CloudFrontEndpoint>)CloudFrontEndpoint.All;
+        CloudFrontEndpoint original = endpoints[0];
+        bool mutationRejected = false;
+
+        try
+        {
+            endpoints[0] = CloudFrontEndpoint.Notice;
+        }
+        catch (NotSupportedException)
+        {
+            mutationRejected = true;
+        }
+        finally
+        {
+            if (!mutationRejected)
+                endpoints[0] = original;
+        }
+
+        TestAssert.Equal(true, mutationRejected, "endpoint mutation rejected");
+        TestAssert.Equal(CloudFrontEndpoint.Api, endpoints[0], "first endpoint");
     }
 
     public static void NoticeRejectsNonOkStatus()
@@ -91,6 +116,46 @@ internal static class CloudFrontEndpointProbeTests
 
         TestAssert.Equal(CloudFrontProbeFailure.BusinessContent, failure, "API failure");
     }
+
+    public static Task RejectsHttpProbeUriBeforeTransport() =>
+        AssertEndpointRejectedAsync(
+            new CloudFrontEndpoint(
+                "www",
+                CloudFrontEndpoint.Api.Domain,
+                new Uri("http://www.limbuscompanyapi.com/")),
+            "HTTP probe URI");
+
+    public static Task RejectsRelativeProbeUriBeforeTransport() =>
+        AssertEndpointRejectedAsync(
+            new CloudFrontEndpoint(
+                "www",
+                CloudFrontEndpoint.Api.Domain,
+                new Uri("/", UriKind.Relative)),
+            "relative probe URI");
+
+    public static Task RejectsHostMismatchBeforeTransport() =>
+        AssertEndpointRejectedAsync(
+            new CloudFrontEndpoint(
+                "www",
+                CloudFrontEndpoint.Api.Domain,
+                CloudFrontEndpoint.Notice.ProbeUri),
+            "host mismatch");
+
+    public static Task RejectsUserInfoBeforeTransport() =>
+        AssertEndpointRejectedAsync(
+            new CloudFrontEndpoint(
+                "www",
+                CloudFrontEndpoint.Api.Domain,
+                new Uri("https://user:password@www.limbuscompanyapi.com/")),
+            "URI user info");
+
+    public static Task RejectsUnsupportedDomainBeforeTransport() =>
+        AssertEndpointRejectedAsync(
+            new CloudFrontEndpoint(
+                "other",
+                "example.com",
+                new Uri("https://example.com/")),
+            "unsupported domain");
 
     public static async Task ProbePreservesSuccessfulResponseDetails()
     {
@@ -198,6 +263,80 @@ internal static class CloudFrontEndpointProbeTests
         }
     }
 
+    public static async Task AggregateFailureUsesTlsPriorityAcrossAllBranches()
+    {
+        var exception = new AggregateException(
+            new HttpRequestException(
+                "first branch",
+                new SocketException((int)SocketError.ConnectionRefused)),
+            new IOException(
+                "second branch",
+                new AuthenticationException("certificate rejected")));
+
+        CloudFrontProbeFailure failure = await ProbeFailureAsync(exception);
+
+        TestAssert.Equal(CloudFrontProbeFailure.Tls, failure, "aggregate failure");
+    }
+
+    public static async Task AggregateFailureFindsSocketInNonFirstBranch()
+    {
+        var exception = new AggregateException(
+            new InvalidOperationException("first branch"),
+            new IOException(
+                "second branch",
+                new SocketException((int)SocketError.ConnectionRefused)));
+
+        CloudFrontProbeFailure failure = await ProbeFailureAsync(exception);
+
+        TestAssert.Equal(CloudFrontProbeFailure.Connection, failure, "aggregate failure");
+    }
+
+    public static async Task AggregateFailureFindsNetworkInNonFirstBranch()
+    {
+        var exception = new AggregateException(
+            new InvalidOperationException("first branch"),
+            new HttpRequestException("second branch"));
+
+        CloudFrontProbeFailure failure = await ProbeFailureAsync(exception);
+
+        TestAssert.Equal(CloudFrontProbeFailure.Network, failure, "aggregate failure");
+    }
+
+    public static async Task TransportFailuresUseFixedSafeErrorSummaries()
+    {
+        const string rawMessage = "secret transport detail\r\ninjected line";
+        var cases = new[]
+        {
+            (
+                Exception: (Exception)new CloudFrontTransportException(
+                    CloudFrontProbeFailure.Tls,
+                    rawMessage),
+                Failure: CloudFrontProbeFailure.Tls,
+                Summary: "TLS negotiation or certificate validation failed."),
+            (
+                Exception: (Exception)new HttpRequestException(
+                    rawMessage,
+                    new SocketException((int)SocketError.ConnectionRefused)),
+                Failure: CloudFrontProbeFailure.Connection,
+                Summary: "Connection to the endpoint failed."),
+            (
+                Exception: (Exception)new HttpRequestException(rawMessage),
+                Failure: CloudFrontProbeFailure.Network,
+                Summary: "The endpoint probe failed due to a network error."),
+        };
+
+        foreach (var item in cases)
+        {
+            CloudFrontProbeResult result = await ProbeResultAsync(item.Exception);
+
+            TestAssert.Equal(item.Failure, result.Failure, $"{item.Failure} failure");
+            TestAssert.Equal(item.Summary, result.ErrorMessage, $"{item.Failure} summary");
+            TestAssert.DoesNotContain(result.ErrorMessage!, "secret", $"{item.Failure} raw detail");
+            TestAssert.DoesNotContain(result.ErrorMessage!, "\r", $"{item.Failure} carriage return");
+            TestAssert.DoesNotContain(result.ErrorMessage!, "\n", $"{item.Failure} newline");
+        }
+    }
+
     public static async Task CallerCancellationIsRethrown()
     {
         using var callerCts = new CancellationTokenSource();
@@ -227,11 +366,52 @@ internal static class CloudFrontEndpointProbeTests
         TestAssert.Equal(CloudFrontProbeFailure.Timeout, result.Failure, "result failure");
     }
 
+    public static async Task DeadlineSignalDoesNotOverwriteTypedTransportFailure()
+    {
+        foreach (CloudFrontProbeFailure expected in new[]
+        {
+            CloudFrontProbeFailure.Tls,
+            CloudFrontProbeFailure.Connection,
+            CloudFrontProbeFailure.Network,
+        })
+        {
+            var transport = new StubTransport(async (_, _, ct) =>
+            {
+                var canceled = new TaskCompletionSource<bool>(
+                    TaskCreationOptions.RunContinuationsAsynchronously);
+                using CancellationTokenRegistration registration = ct.Register(
+                    () => canceled.TrySetResult(true));
+                await canceled.Task;
+                throw new CloudFrontTransportException(expected, "raw transport failure");
+            });
+            var probe = new CloudFrontEndpointProbe(transport, TimeSpan.FromMilliseconds(10));
+
+            CloudFrontProbeResult result = await probe.ProbeAsync(
+                CloudFrontEndpoint.Api,
+                CandidateIp);
+
+            TestAssert.Equal(expected, result.Failure, $"{expected} failure");
+        }
+    }
+
+    public static async Task TransportCancellationBeforeDeadlineReturnsCanceledResult()
+    {
+        var transport = new StubTransport((_, _) => throw new OperationCanceledException());
+        var probe = new CloudFrontEndpointProbe(transport, TimeSpan.FromSeconds(1));
+
+        CloudFrontProbeResult result = await probe.ProbeAsync(
+            CloudFrontEndpoint.Api,
+            CandidateIp);
+
+        TestAssert.Equal(false, result.Success, "result success");
+        TestAssert.Equal(CloudFrontProbeFailure.Canceled, result.Failure, "result failure");
+    }
+
     public static async Task OversizedNoticeBodyIsLimitedAndRejected()
     {
         const string markers = "{\"latestUpdateDate\":\"x\",\"noticeDetailList\":[]}";
         byte[] bytes = Encoding.UTF8.GetBytes(markers + new string('x', 40 * 1024));
-        await using var stream = new MemoryStream(bytes);
+        await using var stream = new SegmentedReadStream(bytes, maxSegmentBytes: 17);
 
         string body = await PinnedCloudFrontHttpTransport.ReadNoticeBodyAsync(
             stream,
@@ -247,12 +427,35 @@ internal static class CloudFrontEndpointProbeTests
         TestAssert.Equal(CloudFrontProbeFailure.BusinessContent, failure, "notice failure");
     }
 
+    public static async Task ExactSizeNoticeBodyIsAcceptedAcrossSegmentedReads()
+    {
+        const string markers = "{\"latestUpdateDate\":\"x\",\"noticeDetailList\":[]}";
+        int markerBytes = Encoding.UTF8.GetByteCount(markers);
+        byte[] bytes = Encoding.UTF8.GetBytes(
+            markers + new string('x', 32 * 1024 - markerBytes));
+        await using var stream = new SegmentedReadStream(bytes, maxSegmentBytes: 13);
+
+        string body = await PinnedCloudFrontHttpTransport.ReadNoticeBodyAsync(
+            stream,
+            CancellationToken.None);
+        CloudFrontProbeFailure failure = CloudFrontEndpointProbe.ValidateResponse(
+            CloudFrontEndpoint.Notice,
+            statusCode: 200,
+            hasApiGatewayHeader: false,
+            body);
+
+        TestAssert.Equal(32 * 1024, Encoding.UTF8.GetByteCount(body), "read byte count");
+        TestAssert.Equal(32 * 1024L, stream.Position, "stream position");
+        TestAssert.Equal(CloudFrontProbeFailure.None, failure, "notice failure");
+    }
+
     public static async Task ApiResponseBodyIsNotRead()
     {
         using var content = new TrackingHttpContent();
 
         string body = await PinnedCloudFrontHttpTransport.ReadRequiredBodyAsync(
             CloudFrontEndpoint.Api,
+            statusCode: 200,
             content,
             CancellationToken.None);
 
@@ -260,12 +463,72 @@ internal static class CloudFrontEndpointProbeTests
         TestAssert.Equal(false, content.WasRead, "API content read");
     }
 
-    public static void PinnedTransportDoesNotFollowRedirects()
+    public static async Task NoticeNonOkStatusDoesNotReadResponseBody()
+    {
+        using var content = new TrackingHttpContent();
+        string body = await PinnedCloudFrontHttpTransport.ReadRequiredBodyAsync(
+            CloudFrontEndpoint.Notice,
+            statusCode: 503,
+            content,
+            CancellationToken.None);
+        var transport = new StubTransport((_, _) =>
+            new CloudFrontHttpResponse(503, false, body, TimeSpan.FromMilliseconds(8)));
+        var probe = new CloudFrontEndpointProbe(transport, TimeSpan.FromSeconds(1));
+
+        CloudFrontProbeResult result = await probe.ProbeAsync(
+            CloudFrontEndpoint.Notice,
+            CandidateIp);
+
+        TestAssert.Equal(false, content.WasRead, "notice content read");
+        TestAssert.Equal<int?>(503, result.StatusCode, "notice status");
+        TestAssert.Equal(CloudFrontProbeFailure.HttpStatus, result.Failure, "notice failure");
+    }
+
+    public static void PinnedTransportUsesSafeHandlerConfiguration()
     {
         using SocketsHttpHandler handler =
             PinnedCloudFrontHttpTransport.CreateHandler(CandidateIp);
 
+        TestAssert.Equal(false, handler.UseProxy, "proxy enabled");
         TestAssert.Equal(false, handler.AllowAutoRedirect, "automatic redirects");
+        TestAssert.Equal(false, handler.ConnectCallback is null, "connect callback missing");
+        TestAssert.Equal<RemoteCertificateValidationCallback?>(
+            null,
+            handler.SslOptions.RemoteCertificateValidationCallback,
+            "certificate validation callback");
+    }
+
+    private static async Task AssertEndpointRejectedAsync(
+        CloudFrontEndpoint endpoint,
+        string name)
+    {
+        bool transportCalled = false;
+        var transport = new StubTransport((_, _) =>
+        {
+            transportCalled = true;
+            return new CloudFrontHttpResponse(400, true, string.Empty, TimeSpan.Zero);
+        });
+        var probe = new CloudFrontEndpointProbe(transport, TimeSpan.FromSeconds(1));
+
+        await TestAssert.ThrowsAsync<ArgumentException>(
+            () => probe.ProbeAsync(endpoint, CandidateIp),
+            name);
+        TestAssert.Equal(false, transportCalled, $"{name} transport called");
+    }
+
+    private static async Task<CloudFrontProbeFailure> ProbeFailureAsync(Exception exception)
+    {
+        CloudFrontProbeResult result = await ProbeResultAsync(exception);
+        return result.Failure;
+    }
+
+    private static async Task<CloudFrontProbeResult> ProbeResultAsync(Exception exception)
+    {
+        var transport = new StubTransport((_, _) => throw exception);
+        var probe = new CloudFrontEndpointProbe(transport, TimeSpan.FromSeconds(1));
+        return await probe.ProbeAsync(
+            CloudFrontEndpoint.Api,
+            CandidateIp);
     }
 
     private sealed class StubTransport : ICloudFrontHttpTransport
@@ -313,5 +576,21 @@ internal static class CloudFrontEndpointProbeTests
             length = 0;
             return true;
         }
+    }
+
+    private sealed class SegmentedReadStream : MemoryStream
+    {
+        private readonly int _maxSegmentBytes;
+
+        public SegmentedReadStream(byte[] buffer, int maxSegmentBytes)
+            : base(buffer) =>
+            _maxSegmentBytes = maxSegmentBytes;
+
+        public override ValueTask<int> ReadAsync(
+            Memory<byte> buffer,
+            CancellationToken cancellationToken = default) =>
+            base.ReadAsync(
+                buffer[..Math.Min(buffer.Length, _maxSegmentBytes)],
+                cancellationToken);
     }
 }
