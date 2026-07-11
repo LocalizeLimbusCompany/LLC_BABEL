@@ -71,26 +71,40 @@ namespace LLC_BABEL.Models
 
             ct.ThrowIfCancellationRequested();
 
-            var sourceTasks = new Task<IReadOnlyList<IPAddress>>[_sources.Count];
+            var sourceTasks = new Task<SourceResolution>[_sources.Count];
             for (int i = 0; i < _sources.Count; i++)
             {
                 sourceTasks[i] = ResolveSourceAsync(
                     _sources[i],
                     domain,
-                    log,
                     ct);
             }
 
-            IReadOnlyList<IPAddress>[] sourceResults =
+            SourceResolution[] sourceResults =
                 await Task.WhenAll(sourceTasks).ConfigureAwait(false);
             ct.ThrowIfCancellationRequested();
+
+            foreach (SourceResolution result in sourceResults)
+            {
+                ct.ThrowIfCancellationRequested();
+                if (result.Failure is not null)
+                {
+                    log?.Invoke(
+                        $"DNS 来源 {result.Source.Name} 失败：{result.Failure.Message}");
+                    ct.ThrowIfCancellationRequested();
+                }
+
+                log?.Invoke(
+                    $"DNS 来源 {result.Source.Name} 返回 {result.Addresses.Count} 个 IPv4");
+                ct.ThrowIfCancellationRequested();
+            }
 
             var publicSourceResults = new IReadOnlyList<IPAddress>[sourceResults.Length];
             for (int sourceIndex = 0; sourceIndex < sourceResults.Length; sourceIndex++)
             {
                 ct.ThrowIfCancellationRequested();
                 var publicAddresses = new List<IPAddress>();
-                foreach (IPAddress address in sourceResults[sourceIndex])
+                foreach (IPAddress address in sourceResults[sourceIndex].Addresses)
                 {
                     ct.ThrowIfCancellationRequested();
                     if (IsPublicIpv4(address))
@@ -179,26 +193,39 @@ namespace LLC_BABEL.Models
             return true;
         }
 
-        private async Task<IReadOnlyList<IPAddress>> ResolveSourceAsync(
+        internal static Task ObserveFault(Task task)
+        {
+            ArgumentNullException.ThrowIfNull(task);
+            return task.ContinueWith(
+                static completed =>
+                {
+                    _ = completed.Exception;
+                },
+                CancellationToken.None,
+                TaskContinuationOptions.OnlyOnFaulted |
+                    TaskContinuationOptions.ExecuteSynchronously,
+                TaskScheduler.Default);
+        }
+
+        private async Task<SourceResolution> ResolveSourceAsync(
             ICloudFrontDnsSource source,
             string domain,
-            Action<string>? log,
             CancellationToken callerToken)
         {
             using var timeout = CancellationTokenSource.CreateLinkedTokenSource(callerToken);
             timeout.CancelAfter(_sourceTimeout);
+            Task<IReadOnlyList<IPAddress>>? sourceTask = null;
+            bool completedThroughWait = false;
 
             try
             {
-                Task<IReadOnlyList<IPAddress>> sourceTask =
-                    source.ResolveIpv4Async(domain, timeout.Token);
+                sourceTask = source.ResolveIpv4Async(domain, timeout.Token);
                 IReadOnlyList<IPAddress> result =
                     await sourceTask.WaitAsync(timeout.Token).ConfigureAwait(false)
                     ?? Array.Empty<IPAddress>();
+                completedThroughWait = true;
                 callerToken.ThrowIfCancellationRequested();
-                log?.Invoke($"DNS 来源 {source.Name} 返回 {result.Count} 个 IPv4");
-                callerToken.ThrowIfCancellationRequested();
-                return result;
+                return new SourceResolution(source, result, Failure: null);
             }
             catch (OperationCanceledException) when (callerToken.IsCancellationRequested)
             {
@@ -207,12 +234,21 @@ namespace LLC_BABEL.Models
             catch (Exception ex)
             {
                 callerToken.ThrowIfCancellationRequested();
-                log?.Invoke($"DNS 来源 {source.Name} 失败：{ex.Message}");
-                callerToken.ThrowIfCancellationRequested();
-                log?.Invoke($"DNS 来源 {source.Name} 返回 0 个 IPv4");
-                callerToken.ThrowIfCancellationRequested();
-                return Array.Empty<IPAddress>();
+                return new SourceResolution(
+                    source,
+                    Array.Empty<IPAddress>(),
+                    ex);
+            }
+            finally
+            {
+                if (sourceTask is not null && !completedThroughWait)
+                    _ = ObserveFault(sourceTask);
             }
         }
+
+        private sealed record SourceResolution(
+            ICloudFrontDnsSource Source,
+            IReadOnlyList<IPAddress> Addresses,
+            Exception? Failure);
     }
 }

@@ -44,8 +44,16 @@ namespace LLC_BABEL.Models
             if (string.IsNullOrWhiteSpace(name))
                 throw new ArgumentException("DNS 来源名称不能为空。", nameof(name));
             ArgumentNullException.ThrowIfNull(endpoint);
-            if (!endpoint.IsAbsoluteUri)
-                throw new ArgumentException("DoH 端点必须是绝对 URI。", nameof(endpoint));
+            if (!endpoint.IsAbsoluteUri ||
+                !string.Equals(
+                    endpoint.Scheme,
+                    Uri.UriSchemeHttps,
+                    StringComparison.OrdinalIgnoreCase))
+            {
+                throw new ArgumentException(
+                    "DoH 端点必须是 HTTPS 绝对 URI。",
+                    nameof(endpoint));
+            }
 
             Name = name;
             _endpoint = endpoint;
@@ -96,48 +104,102 @@ namespace LLC_BABEL.Models
                 if (status != 0)
                     throw new InvalidOperationException($"DoH DNS Status 为 {status}。");
 
-                var addresses = new List<IPAddress>();
-                string? cname = null;
-                if (root.TryGetProperty("Answer", out JsonElement answerElement) &&
-                    answerElement.ValueKind == JsonValueKind.Array)
+                IReadOnlyList<DnsAnswerRecord> records = ParseAnswerRecords(root);
+                string reachableName = currentName;
+                bool followedCname = false;
+
+                while (true)
                 {
-                    foreach (JsonElement answer in answerElement.EnumerateArray())
+                    var addresses = new List<IPAddress>();
+                    foreach (DnsAnswerRecord record in records)
                     {
-                        if (!answer.TryGetProperty("type", out JsonElement typeElement) ||
-                            !typeElement.TryGetInt32(out int recordType) ||
-                            !answer.TryGetProperty("data", out JsonElement dataElement) ||
-                            dataElement.ValueKind != JsonValueKind.String)
+                        if (record.Type != 1 ||
+                            !string.Equals(
+                                record.Owner,
+                                reachableName,
+                                StringComparison.OrdinalIgnoreCase) ||
+                            !IPAddress.TryParse(record.Data, out IPAddress? address) ||
+                            address.AddressFamily != AddressFamily.InterNetwork)
                         {
                             continue;
                         }
 
-                        string data = dataElement.GetString()?.Trim() ?? string.Empty;
-                        if (recordType == 1 &&
-                            IPAddress.TryParse(data, out IPAddress? address) &&
-                            address.AddressFamily == AddressFamily.InterNetwork)
-                        {
-                            addresses.Add(address);
-                        }
-                        else if (recordType == 5 && cname is null)
-                        {
-                            cname = NormalizeDnsName(data);
-                        }
+                        addresses.Add(address);
                     }
+
+                    if (addresses.Count > 0)
+                        return addresses;
+
+                    string? cname = null;
+                    foreach (DnsAnswerRecord record in records)
+                    {
+                        if (record.Type != 5 ||
+                            !string.Equals(
+                                record.Owner,
+                                reachableName,
+                                StringComparison.OrdinalIgnoreCase))
+                        {
+                            continue;
+                        }
+
+                        string target = NormalizeDnsName(record.Data);
+                        if (target.Length == 0)
+                            continue;
+
+                        cname = target;
+                        break;
+                    }
+
+                    if (cname is null)
+                    {
+                        if (!followedCname)
+                            return Array.Empty<IPAddress>();
+
+                        currentName = reachableName;
+                        break;
+                    }
+
+                    if (!visited.Add(cname))
+                        throw new InvalidOperationException("DoH CNAME 链包含循环。");
+
+                    redirects++;
+                    if (redirects > MaxCnameRedirects)
+                        throw new InvalidOperationException("DoH CNAME 链超过 5 层。");
+
+                    reachableName = cname;
+                    followedCname = true;
+                }
+            }
+        }
+
+        private static IReadOnlyList<DnsAnswerRecord> ParseAnswerRecords(JsonElement root)
+        {
+            var records = new List<DnsAnswerRecord>();
+            if (!root.TryGetProperty("Answer", out JsonElement answerElement) ||
+                answerElement.ValueKind != JsonValueKind.Array)
+            {
+                return records;
+            }
+
+            foreach (JsonElement answer in answerElement.EnumerateArray())
+            {
+                if (!answer.TryGetProperty("name", out JsonElement nameElement) ||
+                    nameElement.ValueKind != JsonValueKind.String ||
+                    !answer.TryGetProperty("type", out JsonElement typeElement) ||
+                    !typeElement.TryGetInt32(out int recordType) ||
+                    !answer.TryGetProperty("data", out JsonElement dataElement) ||
+                    dataElement.ValueKind != JsonValueKind.String)
+                {
+                    continue;
                 }
 
-                if (addresses.Count > 0)
-                    return addresses;
-                if (string.IsNullOrEmpty(cname))
-                    return Array.Empty<IPAddress>();
-                if (!visited.Add(cname))
-                    throw new InvalidOperationException("DoH CNAME 链包含循环。");
-
-                redirects++;
-                if (redirects > MaxCnameRedirects)
-                    throw new InvalidOperationException("DoH CNAME 链超过 5 层。");
-
-                currentName = cname;
+                string owner = NormalizeDnsName(nameElement.GetString());
+                string data = dataElement.GetString()?.Trim() ?? string.Empty;
+                if (owner.Length > 0)
+                    records.Add(new DnsAnswerRecord(owner, recordType, data));
             }
+
+            return records;
         }
 
         private Uri BuildRequestUri(string name)
@@ -153,5 +215,7 @@ namespace LLC_BABEL.Models
 
         private static string NormalizeDnsName(string? name) =>
             (name ?? string.Empty).Trim().TrimEnd('.');
+
+        private sealed record DnsAnswerRecord(string Owner, int Type, string Data);
     }
 }

@@ -164,13 +164,37 @@ internal static class CloudFrontDnsCandidateProviderTests
             },
             sourceTimeout: TimeSpan.FromMilliseconds(75));
 
-        IReadOnlyList<IPAddress> actual =
-            await provider.GetCandidatesAsync("www.limbuscompanyapi.com");
+        try
+        {
+            IReadOnlyList<IPAddress> actual = await provider
+                .GetCandidatesAsync("www.limbuscompanyapi.com")
+                .WaitAsync(TimeSpan.FromSeconds(3));
 
-        TestAssert.Sequence(
-            Addresses("3.167.227.5"),
-            actual,
-            "candidates after source timeout");
+            TestAssert.Sequence(
+                Addresses("3.167.227.5"),
+                actual,
+                "candidates after source timeout");
+        }
+        finally
+        {
+            neverCompletes.TrySetCanceled();
+        }
+    }
+
+    public static async Task FaultObserverCompletesAfterLateSourceFailure()
+    {
+        var lateSource = new TaskCompletionSource<IReadOnlyList<IPAddress>>(
+            TaskCreationOptions.RunContinuationsAsynchronously);
+        Task observer = CloudFrontDnsCandidateProvider.ObserveFault(lateSource.Task);
+
+        lateSource.TrySetException(
+            new InvalidOperationException("late source failure"));
+        await observer.WaitAsync(TimeSpan.FromSeconds(1));
+
+        TestAssert.Equal(
+            TaskStatus.RanToCompletion,
+            observer.Status,
+            "fault observer status");
     }
 
     public static async Task PropagatesCallerCancellation()
@@ -353,6 +377,76 @@ internal static class CloudFrontDnsCandidateProviderTests
         TestAssert.Contains(log, "DNS 聚合完成：2 个唯一公网 IPv4", "final count log");
     }
 
+    public static async Task LogsSourcesSeriallyInConfiguredOrder()
+    {
+        var firstResult = new TaskCompletionSource<IReadOnlyList<IPAddress>>(
+            TaskCreationOptions.RunContinuationsAsynchronously);
+        var secondStarted = new TaskCompletionSource<bool>(
+            TaskCreationOptions.RunContinuationsAsynchronously);
+        var messages = new List<string>();
+        var provider = new CloudFrontDnsCandidateProvider(
+            new ICloudFrontDnsSource[]
+            {
+                new DelegateDnsSource("first", _ => firstResult.Task),
+                new DelegateDnsSource(
+                    "second",
+                    _ =>
+                    {
+                        secondStarted.TrySetResult(true);
+                        return Task.FromResult<IReadOnlyList<IPAddress>>(
+                            Addresses("3.167.227.5"));
+                    }),
+            },
+            sourceTimeout: TimeSpan.FromSeconds(1));
+
+        Task<IReadOnlyList<IPAddress>> pending = provider.GetCandidatesAsync(
+            "www.limbuscompanyapi.com",
+            messages.Add);
+        await secondStarted.Task;
+        firstResult.TrySetResult(Addresses("18.65.25.42"));
+        await pending;
+
+        TestAssert.Sequence(
+            new[]
+            {
+                "DNS 来源 first 返回 1 个 IPv4",
+                "DNS 来源 second 返回 1 个 IPv4",
+                "DNS 聚合完成：2 个唯一公网 IPv4",
+            },
+            messages,
+            "serial source logs");
+    }
+
+    public static async Task PropagatesLogCallbackExceptionOnce()
+    {
+        var provider = new CloudFrontDnsCandidateProvider(
+            new ICloudFrontDnsSource[]
+            {
+                new ImmediateDnsSource("system", "18.65.25.42"),
+            });
+        var expected = new InvalidOperationException("log callback failed");
+        Exception? actual = null;
+        int callbackCount = 0;
+
+        try
+        {
+            await provider.GetCandidatesAsync(
+                "www.limbuscompanyapi.com",
+                _ =>
+                {
+                    callbackCount++;
+                    throw expected;
+                });
+        }
+        catch (Exception ex)
+        {
+            actual = ex;
+        }
+
+        TestAssert.Equal(expected, actual, "log callback exception");
+        TestAssert.Equal(1, callbackCount, "log callback invocation count");
+    }
+
     public static async Task DohReturnsDirectAResponse()
     {
         var handler = new StubHttpMessageHandler(
@@ -376,6 +470,78 @@ internal static class CloudFrontDnsCandidateProviderTests
             handler.RequestedUris,
             "direct DoH requests");
         TestAssert.Equal(true, handler.AcceptsDnsJson[0], "DoH Accept header");
+    }
+
+    public static async Task DohIgnoresUnrelatedAAndFollowsQueriedCname()
+    {
+        var handler = new StubHttpMessageHandler(
+            DnsResponse(
+                "{\"Status\":0,\"Answer\":[{\"name\":\"unrelated.example.\",\"type\":1,\"TTL\":60,\"data\":\"18.65.25.42\"},{\"name\":\"alias.example.\",\"type\":5,\"TTL\":60,\"data\":\"target.example.\"}]}"),
+            DnsResponse(
+                "{\"Status\":0,\"Answer\":[{\"name\":\"target.example.\",\"type\":1,\"TTL\":60,\"data\":\"3.167.227.5\"}]}"));
+        using var client = new HttpClient(handler);
+        var source = new DohJsonDnsSource(
+            "test DoH",
+            new Uri("https://resolver.example/resolve"),
+            client);
+
+        IReadOnlyList<IPAddress> actual =
+            await source.ResolveIpv4Async("alias.example");
+
+        TestAssert.Sequence(
+            Addresses("3.167.227.5"),
+            actual,
+            "owner-filtered DoH A records");
+        TestAssert.Sequence(
+            new[]
+            {
+                "https://resolver.example/resolve?name=alias.example&type=A",
+                "https://resolver.example/resolve?name=target.example&type=A",
+            },
+            handler.RequestedUris,
+            "owner-filtered DoH requests");
+    }
+
+    public static async Task DohIgnoresUnrelatedCname()
+    {
+        var handler = new StubHttpMessageHandler(
+            DnsResponse(
+                "{\"Status\":0,\"Answer\":[{\"name\":\"unrelated.example.\",\"type\":5,\"TTL\":60,\"data\":\"trap.example.\"}]}"));
+        using var client = new HttpClient(handler);
+        var source = new DohJsonDnsSource(
+            "test DoH",
+            new Uri("https://resolver.example/resolve"),
+            client);
+
+        IReadOnlyList<IPAddress> actual =
+            await source.ResolveIpv4Async("alias.example");
+
+        TestAssert.Sequence(
+            Array.Empty<IPAddress>(),
+            actual,
+            "unrelated CNAME result");
+        TestAssert.Equal(1, handler.RequestedUris.Count, "unrelated CNAME request count");
+    }
+
+    public static async Task DohUsesReachableCnameAndTargetAFromSameAnswer()
+    {
+        var handler = new StubHttpMessageHandler(
+            DnsResponse(
+                "{\"Status\":0,\"Answer\":[{\"name\":\"TARGET.EXAMPLE.\",\"type\":1,\"TTL\":60,\"data\":\"18.154.144.24\"},{\"name\":\"alias.example.\",\"type\":5,\"TTL\":60,\"data\":\"target.example.\"}]}"));
+        using var client = new HttpClient(handler);
+        var source = new DohJsonDnsSource(
+            "test DoH",
+            new Uri("https://resolver.example/resolve"),
+            client);
+
+        IReadOnlyList<IPAddress> actual =
+            await source.ResolveIpv4Async("alias.example");
+
+        TestAssert.Sequence(
+            Addresses("18.154.144.24"),
+            actual,
+            "inline CNAME A records");
+        TestAssert.Equal(1, handler.RequestedUris.Count, "inline CNAME request count");
     }
 
     public static async Task DohFollowsCnameOnlyResponseToAResponse()
@@ -474,6 +640,19 @@ internal static class CloudFrontDnsCandidateProviderTests
         await TestAssert.ThrowsAsync<HttpRequestException>(
             async () => await source.ResolveIpv4Async("alias.example"),
             "DoH HTTP failure");
+    }
+
+    public static async Task DohRejectsNonHttpsEndpoint()
+    {
+        await TestAssert.ThrowsAsync<ArgumentException>(
+            () =>
+            {
+                _ = new DohJsonDnsSource(
+                    "test DoH",
+                    new Uri("http://resolver.example/resolve"));
+                return Task.CompletedTask;
+            },
+            "non-HTTPS DoH endpoint");
     }
 
     public static async Task DohDoesNotDisposeInjectedHttpClient()
