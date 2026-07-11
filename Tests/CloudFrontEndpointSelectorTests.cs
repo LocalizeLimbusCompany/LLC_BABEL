@@ -118,6 +118,28 @@ internal static class CloudFrontEndpointSelectorTests
         TestAssert.Equal(2, result?.SuccessCount, "successful final count");
     }
 
+    public static void MedianHelperIsInternalAndUsesExactTicks()
+    {
+        TimeSpan oddMedian = CloudFrontEndpointSelector.Median(
+            new[]
+            {
+                TimeSpan.FromTicks(3),
+                TimeSpan.FromTicks(7),
+                TimeSpan.FromTicks(11),
+            });
+        TimeSpan evenMedian = CloudFrontEndpointSelector.Median(
+            new[]
+            {
+                TimeSpan.FromTicks(3),
+                TimeSpan.FromTicks(7),
+                TimeSpan.FromTicks(11),
+                TimeSpan.FromTicks(15),
+            });
+
+        TestAssert.Equal(TimeSpan.FromTicks(7), oddMedian, "odd exact-tick median");
+        TestAssert.Equal(TimeSpan.FromTicks(9), evenMedian, "even exact-tick median");
+    }
+
     public static async Task RanksByMedianThenWorstThenFailuresThenOrdinalIp()
     {
         IPAddress medianWinner = await SelectBetweenAsync(
@@ -220,6 +242,63 @@ internal static class CloudFrontEndpointSelectorTests
             throw new InvalidOperationException(
                 $"shared probe gate: expected at most 6 active probes, got {probe.MaxActive}");
         }
+    }
+
+    public static async Task ConcurrentSelectionsSerializeSharedLogCallback()
+    {
+        IPAddress wwwIp = Address("198.51.100.65");
+        IPAddress noticeIp = Address("198.51.100.66");
+        var probe = new ScriptedProbe();
+        probe.Add(wwwIp, SuccessMs(1), SuccessMs(2), SuccessMs(3));
+        probe.Add(noticeIp, SuccessMs(1), SuccessMs(2), SuccessMs(3));
+        var selector = new CloudFrontEndpointSelector(
+            probe,
+            maxConcurrency: 2,
+            finalistCount: 1,
+            finalAttempts: 2);
+        using var callback = new BlockingLogCallback();
+        (Thread firstThread, Task firstCompletion) = CreateThreadedOperation(
+            () => selector.SelectAsync(
+                CloudFrontEndpoint.Api,
+                new[] { wwwIp },
+                callback.Report));
+        firstThread.Start();
+
+        Thread? secondThread = null;
+        Task? secondCompletion = null;
+        try
+        {
+            await callback.FirstEntered.WaitAsync(TimeSpan.FromSeconds(3));
+            var secondStarted = new TaskCompletionSource<object?>(
+                TaskCreationOptions.RunContinuationsAsynchronously);
+            (secondThread, secondCompletion) = CreateThreadedOperation(
+                () => selector.SelectAsync(
+                    CloudFrontEndpoint.Notice,
+                    new[] { noticeIp },
+                    callback.Report),
+                () => secondStarted.TrySetResult(null));
+            secondThread.Start();
+            await secondStarted.Task.WaitAsync(TimeSpan.FromSeconds(3));
+
+            bool reachedCallbackBoundary = SpinWait.SpinUntil(
+                () => callback.MaxConcurrent > 1
+                    || !secondThread.IsAlive
+                    || (secondThread.ThreadState & ThreadState.WaitSleepJoin) != 0,
+                TimeSpan.FromSeconds(3));
+            TestAssert.Equal(true, reachedCallbackBoundary, "second log callback boundary");
+            TestAssert.Equal(1, callback.MaxConcurrent, "shared log callback before release");
+        }
+        finally
+        {
+            callback.ReleaseFirst();
+        }
+
+        if (secondCompletion is null)
+            throw new InvalidOperationException("The second selection thread was not started.");
+
+        await Task.WhenAll(firstCompletion, secondCompletion)
+            .WaitAsync(TimeSpan.FromSeconds(3));
+        TestAssert.Equal(1, callback.MaxConcurrent, "shared log callback concurrency");
     }
 
     public static async Task CallerCancellationPropagatesAndReleasesGatePermit()
@@ -475,6 +554,31 @@ internal static class CloudFrontEndpointSelectorTests
         }
     }
 
+    private static (Thread Thread, Task Completion) CreateThreadedOperation(
+        Func<Task> operation,
+        Action? beforeOperation = null)
+    {
+        var completion = new TaskCompletionSource<object?>(
+            TaskCreationOptions.RunContinuationsAsynchronously);
+        var thread = new Thread(() =>
+        {
+            beforeOperation?.Invoke();
+            try
+            {
+                operation().GetAwaiter().GetResult();
+                completion.TrySetResult(null);
+            }
+            catch (Exception exception)
+            {
+                completion.TrySetException(exception);
+            }
+        })
+        {
+            IsBackground = true,
+        };
+        return (thread, completion.Task);
+    }
+
     private readonly record struct ProbeOutcome(bool Success, TimeSpan Elapsed);
 
     private delegate Task<CloudFrontProbeResult> ProbeScript(
@@ -619,6 +723,41 @@ internal static class CloudFrontEndpointSelectorTests
             lock (_sync)
                 return _reports.ToArray();
         }
+    }
+
+    private sealed class BlockingLogCallback : IDisposable
+    {
+        private readonly ManualResetEventSlim _releaseFirst = new(initialState: false);
+        private readonly TaskCompletionSource<object?> _firstEntered =
+            new(TaskCreationOptions.RunContinuationsAsynchronously);
+        private int _active;
+        private int _maxConcurrent;
+        private int _firstClaimed;
+
+        public Task FirstEntered => _firstEntered.Task;
+        public int MaxConcurrent => Volatile.Read(ref _maxConcurrent);
+
+        public void Report(string _)
+        {
+            int active = Interlocked.Increment(ref _active);
+            UpdateMax(ref _maxConcurrent, active);
+            try
+            {
+                if (Interlocked.CompareExchange(ref _firstClaimed, 1, 0) == 0)
+                {
+                    _firstEntered.TrySetResult(null);
+                    _releaseFirst.Wait();
+                }
+            }
+            finally
+            {
+                Interlocked.Decrement(ref _active);
+            }
+        }
+
+        public void ReleaseFirst() => _releaseFirst.Set();
+
+        public void Dispose() => _releaseFirst.Dispose();
     }
 
     private sealed class DelegateProgress<T>(Action<T> report) : IProgress<T>

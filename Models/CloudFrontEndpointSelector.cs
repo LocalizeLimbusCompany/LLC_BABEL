@@ -273,7 +273,7 @@ namespace LLC_BABEL.Models
                 log(message);
         }
 
-        private static TimeSpan Median(IReadOnlyList<TimeSpan> sortedLatencies)
+        internal static TimeSpan Median(IReadOnlyList<TimeSpan> sortedLatencies)
         {
             int middle = sortedLatencies.Count / 2;
             if ((sortedLatencies.Count & 1) == 1)
