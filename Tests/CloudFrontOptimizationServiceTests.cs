@@ -240,6 +240,100 @@ internal static class CloudFrontOptimizationServiceTests
             "progress callback cancellation");
     }
 
+    public static async Task EndpointCancellationWithoutTerminationSourcePropagates()
+    {
+        var provider = CreateCandidateProvider(
+            IPAddress.Parse("198.51.100.87"),
+            IPAddress.Parse("198.51.100.88"));
+        var selector = new FakeSelector
+        {
+            Handler = (endpoint, _) =>
+            {
+                if (endpoint == CloudFrontEndpoint.Api)
+                    throw new OperationCanceledException("endpoint cancellation");
+
+                return Task.FromResult<CloudFrontSelectionResult?>(null);
+            },
+        };
+        var service = new CloudFrontOptimizationService(
+            provider,
+            selector,
+            overallTimeout: TimeSpan.FromSeconds(2));
+
+        await TestAssert.ThrowsAsync<OperationCanceledException>(
+            () => service.OptimizeAsync().WaitAsync(TimeSpan.FromSeconds(1)),
+            "endpoint cancellation without source");
+    }
+
+    public static async Task CallerCancellationRemainsFirstAfterDeadlineDuringCleanup()
+    {
+        var provider = CreateCandidateProvider(
+            IPAddress.Parse("198.51.100.89"),
+            IPAddress.Parse("198.51.100.90"));
+        var selector = new CancellationCleanupSelector();
+        var service = new CloudFrontOptimizationService(
+            provider,
+            selector,
+            overallTimeout: TimeSpan.FromMilliseconds(200));
+        using var callerCancellation = new CancellationTokenSource();
+
+        Task<CloudFrontOptimizationResult> optimization = service.OptimizeAsync(
+            ct: callerCancellation.Token);
+        try
+        {
+            await selector.BothStarted.WaitAsync(TimeSpan.FromSeconds(1));
+            callerCancellation.Cancel();
+            await selector.CancellationObserved.WaitAsync(TimeSpan.FromSeconds(1));
+
+            using var afterDeadline = new CancellationTokenSource(
+                TimeSpan.FromMilliseconds(400));
+            var deadlinePassed = new TaskCompletionSource<object?>(
+                TaskCreationOptions.RunContinuationsAsynchronously);
+            using CancellationTokenRegistration deadlineRegistration =
+                afterDeadline.Token.Register(
+                    () => deadlinePassed.TrySetResult(null));
+            await deadlinePassed.Task.WaitAsync(TimeSpan.FromSeconds(1));
+        }
+        finally
+        {
+            selector.ReleaseCleanup();
+        }
+
+        await TestAssert.ThrowsAsync<OperationCanceledException>(
+            () => optimization,
+            "caller-first cancellation");
+    }
+
+    public static async Task InternalDeadlineRemainsFirstDuringLaterCallerCancellation()
+    {
+        var provider = CreateCandidateProvider(
+            IPAddress.Parse("198.51.100.91"),
+            IPAddress.Parse("198.51.100.92"));
+        var selector = new CancellationCleanupSelector();
+        var service = new CloudFrontOptimizationService(
+            provider,
+            selector,
+            overallTimeout: TimeSpan.FromMilliseconds(50));
+        using var callerCancellation = new CancellationTokenSource();
+
+        Task<CloudFrontOptimizationResult> optimization = service.OptimizeAsync(
+            ct: callerCancellation.Token);
+        try
+        {
+            await selector.CancellationObserved.WaitAsync(TimeSpan.FromSeconds(1));
+            callerCancellation.Cancel();
+        }
+        finally
+        {
+            selector.ReleaseCleanup();
+        }
+
+        CloudFrontOptimizationResult result = await optimization;
+
+        TestAssert.Equal(true, result.TimedOut, "deadline-first timed out");
+        TestAssert.Equal(0, result.Results.Count, "deadline-first result count");
+    }
+
     public static async Task CallerCancellationIsRethrown()
     {
         var provider = CreateCandidateProvider(
@@ -321,6 +415,53 @@ internal static class CloudFrontOptimizationServiceTests
 
         TestAssert.Equal(false, result.TimedOut, "timed out");
         TestAssert.Equal(2, result.Results.Count, "result count");
+    }
+
+    public static async Task ConcurrentEndpointProgressCallbacksAreSerialized()
+    {
+        IPAddress apiIp = IPAddress.Parse("198.51.100.121");
+        IPAddress noticeIp = IPAddress.Parse("198.51.100.122");
+        var provider = CreateCandidateProvider(apiIp, noticeIp);
+        var selector = new ConcurrentProgressSelector(
+            Selection(CloudFrontEndpoint.Api, apiIp),
+            Selection(CloudFrontEndpoint.Notice, noticeIp));
+        var service = new CloudFrontOptimizationService(
+            provider,
+            selector,
+            overallTimeout: TimeSpan.FromSeconds(2));
+        var progress = new BlockingQualificationProgress();
+
+        Task<CloudFrontOptimizationResult> optimization =
+            service.OptimizeAsync(progress: progress);
+        try
+        {
+            await progress.FirstEntered.WaitAsync(TimeSpan.FromSeconds(1));
+            await selector.BothReportsAttempted.WaitAsync(TimeSpan.FromSeconds(1));
+            Thread secondReportThread = selector.ReportThreads.Single(
+                thread => thread.ManagedThreadId != progress.FirstThreadId);
+            bool reachedCallbackBoundary = SpinWait.SpinUntil(
+                () => progress.MaxConcurrent > 1
+                    || !secondReportThread.IsAlive
+                    || (secondReportThread.ThreadState &
+                        ThreadState.WaitSleepJoin) != 0,
+                TimeSpan.FromSeconds(1));
+            TestAssert.Equal(
+                true,
+                reachedCallbackBoundary,
+                "second service callback boundary");
+            TestAssert.Equal(1, progress.CallCount, "blocked callback count");
+            TestAssert.Equal(1, progress.MaxConcurrent, "blocked callback concurrency");
+        }
+        finally
+        {
+            progress.ReleaseFirst();
+        }
+
+        CloudFrontOptimizationResult result = await optimization;
+
+        TestAssert.Equal(2, progress.CallCount, "callback count");
+        TestAssert.Equal(1, progress.MaxConcurrent, "callback concurrency");
+        TestAssert.Equal(2, result.Results.Count, "serialized callback result count");
     }
 
     private static FakeCandidateProvider CreateCandidateProvider(
@@ -664,5 +805,195 @@ internal static class CloudFrontOptimizationServiceTests
 
     private sealed class CallbackCanceledException : OperationCanceledException
     {
+    }
+
+    private sealed class CancellationCleanupSelector :
+        ICloudFrontEndpointSelector
+    {
+        private readonly TaskCompletionSource<object?> _bothStarted = new(
+            TaskCreationOptions.RunContinuationsAsynchronously);
+        private readonly TaskCompletionSource<object?> _cancellationObserved = new(
+            TaskCreationOptions.RunContinuationsAsynchronously);
+        private readonly TaskCompletionSource<object?> _releaseCleanup = new(
+            TaskCreationOptions.RunContinuationsAsynchronously);
+        private int _started;
+
+        public Task BothStarted => _bothStarted.Task;
+
+        public Task CancellationObserved => _cancellationObserved.Task;
+
+        public async Task<CloudFrontSelectionResult?> SelectAsync(
+            CloudFrontEndpoint endpoint,
+            IReadOnlyList<IPAddress> candidates,
+            Action<string>? log = null,
+            IProgress<CloudFrontSelectionProgress>? progress = null,
+            CancellationToken ct = default)
+        {
+            if (Interlocked.Increment(ref _started) == CloudFrontEndpoint.All.Count)
+                _bothStarted.TrySetResult(null);
+
+            try
+            {
+                await Task.Delay(Timeout.InfiniteTimeSpan, ct);
+                return null;
+            }
+            catch (OperationCanceledException)
+            {
+                _cancellationObserved.TrySetResult(null);
+                await _releaseCleanup.Task;
+                throw;
+            }
+        }
+
+        public void ReleaseCleanup() => _releaseCleanup.TrySetResult(null);
+    }
+
+    private sealed class ConcurrentProgressSelector :
+        ICloudFrontEndpointSelector
+    {
+        private readonly Dictionary<string, CloudFrontSelectionResult> _results;
+        private readonly TaskCompletionSource<object?> _bothStarted = new(
+            TaskCreationOptions.RunContinuationsAsynchronously);
+        private readonly TaskCompletionSource<object?> _bothReportsAttempted = new(
+            TaskCreationOptions.RunContinuationsAsynchronously);
+        private readonly object _sync = new();
+        private readonly List<Thread> _reportThreads = new();
+        private int _started;
+        private int _reportAttempts;
+
+        public ConcurrentProgressSelector(
+            CloudFrontSelectionResult apiResult,
+            CloudFrontSelectionResult noticeResult)
+        {
+            _results = new Dictionary<string, CloudFrontSelectionResult>(
+                StringComparer.OrdinalIgnoreCase)
+            {
+                [apiResult.Endpoint.Domain] = apiResult,
+                [noticeResult.Endpoint.Domain] = noticeResult,
+            };
+        }
+
+        public Task BothReportsAttempted => _bothReportsAttempted.Task;
+
+        public IReadOnlyList<Thread> ReportThreads
+        {
+            get
+            {
+                lock (_sync)
+                    return _reportThreads.ToArray();
+            }
+        }
+
+        public async Task<CloudFrontSelectionResult?> SelectAsync(
+            CloudFrontEndpoint endpoint,
+            IReadOnlyList<IPAddress> candidates,
+            Action<string>? log = null,
+            IProgress<CloudFrontSelectionProgress>? progress = null,
+            CancellationToken ct = default)
+        {
+            if (Interlocked.Increment(ref _started) == CloudFrontEndpoint.All.Count)
+                _bothStarted.TrySetResult(null);
+
+            await _bothStarted.Task.WaitAsync(ct);
+            var completion = new TaskCompletionSource<object?>(
+                TaskCreationOptions.RunContinuationsAsynchronously);
+            var reportThread = new Thread(
+                () =>
+                {
+                    try
+                    {
+                        if (Interlocked.Increment(ref _reportAttempts) ==
+                            CloudFrontEndpoint.All.Count)
+                        {
+                            _bothReportsAttempted.TrySetResult(null);
+                        }
+
+                        progress?.Report(
+                            new CloudFrontSelectionProgress(
+                                endpoint.Domain,
+                                CloudFrontSelectionStage.Qualification,
+                                Completed: 1,
+                                Total: 1));
+                        completion.TrySetResult(null);
+                    }
+                    catch (Exception exception)
+                    {
+                        completion.TrySetException(exception);
+                    }
+                })
+            {
+                IsBackground = true,
+            };
+            lock (_sync)
+                _reportThreads.Add(reportThread);
+            reportThread.Start();
+
+            await completion.Task.WaitAsync(ct);
+            return _results[endpoint.Domain];
+        }
+    }
+
+    private sealed class BlockingQualificationProgress :
+        IProgress<CloudFrontOptimizationProgress>
+    {
+        private readonly TaskCompletionSource<object?> _firstEntered = new(
+            TaskCreationOptions.RunContinuationsAsynchronously);
+        private readonly ManualResetEventSlim _releaseFirst = new();
+        private int _callCount;
+        private int _concurrent;
+        private int _maxConcurrent;
+        private int _firstThreadId;
+
+        public Task FirstEntered => _firstEntered.Task;
+
+        public int CallCount => Volatile.Read(ref _callCount);
+
+        public int MaxConcurrent => Volatile.Read(ref _maxConcurrent);
+
+        public int FirstThreadId => Volatile.Read(ref _firstThreadId);
+
+        public void ReleaseFirst() => _releaseFirst.Set();
+
+        public void Report(CloudFrontOptimizationProgress value)
+        {
+            if (!value.Message.Contains("qualification", StringComparison.Ordinal))
+                return;
+
+            int concurrent = Interlocked.Increment(ref _concurrent);
+            UpdateMaximum(ref _maxConcurrent, concurrent);
+            int call = Interlocked.Increment(ref _callCount);
+            try
+            {
+                if (call == 1)
+                {
+                    Volatile.Write(
+                        ref _firstThreadId,
+                        Environment.CurrentManagedThreadId);
+                    _firstEntered.TrySetResult(null);
+                    if (!_releaseFirst.Wait(TimeSpan.FromSeconds(1)))
+                    {
+                        throw new InvalidOperationException(
+                            "The blocked callback was not released.");
+                    }
+                }
+            }
+            finally
+            {
+                Interlocked.Decrement(ref _concurrent);
+            }
+        }
+
+        private static void UpdateMaximum(ref int maximum, int value)
+        {
+            int snapshot;
+            do
+            {
+                snapshot = Volatile.Read(ref maximum);
+                if (snapshot >= value)
+                    return;
+            }
+            while (Interlocked.CompareExchange(ref maximum, value, snapshot) !=
+                snapshot);
+        }
     }
 }

@@ -19,6 +19,15 @@ namespace LLC_BABEL.Models
 
     public interface ICloudFrontOptimizationService
     {
+        /// <summary>
+        /// Optimizes both supported CloudFront endpoint domains independently.
+        /// </summary>
+        /// <remarks>
+        /// For each invocation, the service calls <paramref name="log"/> and
+        /// <c>progress.Report</c> synchronously and serially across both endpoint
+        /// pipelines. Callbacks must return promptly and must not synchronously
+        /// re-enter this optimization service or its shared endpoint selector.
+        /// </remarks>
         Task<CloudFrontOptimizationResult> OptimizeAsync(
             Action<string>? log = null,
             IProgress<CloudFrontOptimizationProgress>? progress = null,
@@ -61,6 +70,7 @@ namespace LLC_BABEL.Models
                 overallTimeout: TimeSpan.FromSeconds(45));
         }
 
+        /// <inheritdoc />
         public async Task<CloudFrontOptimizationResult> OptimizeAsync(
             Action<string>? log = null,
             IProgress<CloudFrontOptimizationProgress>? progress = null,
@@ -69,9 +79,9 @@ namespace LLC_BABEL.Models
             ct.ThrowIfCancellationRequested();
             long startedAt = Stopwatch.GetTimestamp();
 
-            using var overallCancellation =
-                CancellationTokenSource.CreateLinkedTokenSource(ct);
-            overallCancellation.CancelAfter(_overallTimeout);
+            using var termination = new OptimizationTermination(
+                ct,
+                _overallTimeout);
 
             var callbackSync = new object();
             Action<string>? serializedLog = log is null
@@ -105,24 +115,20 @@ namespace LLC_BABEL.Models
                     serializedLog,
                     progressTracker,
                     resultCollector,
-                    overallCancellation.Token);
+                    termination.WorkToken);
             }
 
             Task allEndpoints = Task.WhenAll(endpointTasks);
-            Task cancellationSignal = Task.Delay(
-                Timeout.InfiniteTimeSpan,
-                overallCancellation.Token);
             Task firstCompletion = await Task.WhenAny(
-                allEndpoints,
-                cancellationSignal).ConfigureAwait(false);
+                termination.ReasonSignal,
+                allEndpoints).ConfigureAwait(false);
 
             if (ReferenceEquals(firstCompletion, allEndpoints))
             {
-                overallCancellation.CancelAfter(Timeout.InfiniteTimeSpan);
+                termination.StopDeadline();
                 try
                 {
                     await allEndpoints.ConfigureAwait(false);
-                    ct.ThrowIfCancellationRequested();
                     return resultCollector.CreateResult();
                 }
                 catch (CallbackInvocationException exception)
@@ -130,20 +136,18 @@ namespace LLC_BABEL.Models
                     exception.RethrowOriginal();
                     throw;
                 }
-                catch (OperationCanceledException) when (ct.IsCancellationRequested)
-                {
-                    throw;
-                }
                 catch (OperationCanceledException)
-                    when (overallCancellation.IsCancellationRequested)
                 {
-                    resultCollector.MarkTimedOut();
-                    ct.ThrowIfCancellationRequested();
-                    return resultCollector.CreateResult();
+                    if (!termination.TryGetReason(out TerminationReason reason))
+                        throw;
+
+                    return CompleteTermination(reason, resultCollector, ct);
                 }
             }
 
-            if (!ct.IsCancellationRequested)
+            TerminationReason terminationReason =
+                await termination.ReasonSignal.ConfigureAwait(false);
+            if (terminationReason == TerminationReason.Deadline)
                 resultCollector.MarkTimedOut();
 
             try
@@ -156,11 +160,25 @@ namespace LLC_BABEL.Models
                 throw;
             }
             catch (OperationCanceledException)
-                when (overallCancellation.IsCancellationRequested)
+                when (termination.WorkToken.IsCancellationRequested)
             {
             }
 
-            ct.ThrowIfCancellationRequested();
+            return CompleteTermination(terminationReason, resultCollector, ct);
+        }
+
+        private static CloudFrontOptimizationResult CompleteTermination(
+            TerminationReason reason,
+            DeadlineResultCollector resultCollector,
+            CancellationToken callerToken)
+        {
+            if (reason == TerminationReason.Caller)
+            {
+                callerToken.ThrowIfCancellationRequested();
+                throw new OperationCanceledException(callerToken);
+            }
+
+            resultCollector.MarkTimedOut();
             return resultCollector.CreateResult();
         }
 
@@ -336,6 +354,87 @@ namespace LLC_BABEL.Models
             }
 
             public void RethrowOriginal() => _original.Throw();
+        }
+
+        private enum TerminationReason
+        {
+            Caller = 1,
+            Deadline = 2,
+        }
+
+        private sealed class OptimizationTermination : IDisposable
+        {
+            private readonly CancellationTokenSource _deadlineSource = new();
+            private readonly CancellationTokenSource _callerWorkSource = new();
+            private readonly CancellationTokenSource _deadlineWorkSource = new();
+            private readonly CancellationTokenSource _workSource;
+            private readonly CancellationTokenRegistration _callerRegistration;
+            private readonly CancellationTokenRegistration _deadlineRegistration;
+            private readonly TaskCompletionSource<TerminationReason> _reasonSignal =
+                new(TaskCreationOptions.RunContinuationsAsynchronously);
+            private int _reason;
+
+            public OptimizationTermination(
+                CancellationToken callerToken,
+                TimeSpan timeout)
+            {
+                _workSource = CancellationTokenSource.CreateLinkedTokenSource(
+                    _callerWorkSource.Token,
+                    _deadlineWorkSource.Token);
+                _callerRegistration = callerToken.Register(
+                    static state =>
+                        ((OptimizationTermination)state!).Signal(
+                            TerminationReason.Caller),
+                    this);
+                _deadlineRegistration = _deadlineSource.Token.Register(
+                    static state =>
+                        ((OptimizationTermination)state!).Signal(
+                            TerminationReason.Deadline),
+                    this);
+                _deadlineSource.CancelAfter(timeout);
+            }
+
+            public CancellationToken WorkToken => _workSource.Token;
+
+            public Task<TerminationReason> ReasonSignal => _reasonSignal.Task;
+
+            public bool TryGetReason(out TerminationReason reason)
+            {
+                int value = Volatile.Read(ref _reason);
+                reason = (TerminationReason)value;
+                return value != 0;
+            }
+
+            public void StopDeadline() =>
+                _deadlineSource.CancelAfter(Timeout.InfiniteTimeSpan);
+
+            public void Dispose()
+            {
+                StopDeadline();
+                _callerRegistration.Dispose();
+                _deadlineRegistration.Dispose();
+                _workSource.Dispose();
+                _callerWorkSource.Dispose();
+                _deadlineWorkSource.Dispose();
+                _deadlineSource.Dispose();
+            }
+
+            private void Signal(TerminationReason reason)
+            {
+                if (Interlocked.CompareExchange(
+                    ref _reason,
+                    (int)reason,
+                    comparand: 0) == 0)
+                {
+                    _reasonSignal.TrySetResult(reason);
+                }
+
+                CancellationTokenSource workSource =
+                    reason == TerminationReason.Caller
+                        ? _callerWorkSource
+                        : _deadlineWorkSource;
+                workSource.Cancel();
+            }
         }
 
         private sealed class OptimizationProgressTracker
