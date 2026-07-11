@@ -48,7 +48,10 @@ namespace LLC_BABEL.Views
                 return;
 
             bool applyHosts = await ShowApplyHostsDialogAsync();
-            if (applyHosts)
+            if (applyHosts && MainWindowViewModel.CanApplyOptimizationDialog(
+                vm,
+                _subscribedViewModel,
+                DataContext))
                 await vm.ApplyHostsAsync();
         }
 

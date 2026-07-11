@@ -51,6 +51,13 @@ namespace LLC_BABEL.ViewModels
 
         public event Func<Task>? OptimizationCompleted;
 
+        internal static bool CanApplyOptimizationDialog(
+            MainWindowViewModel capturedViewModel,
+            MainWindowViewModel? subscribedViewModel,
+            object? dataContext) =>
+            ReferenceEquals(capturedViewModel, subscribedViewModel) &&
+            ReferenceEquals(capturedViewModel, dataContext);
+
         [ObservableProperty]
         [NotifyCanExecuteChangedFor(nameof(OptimizeCommand))]
         [NotifyCanExecuteChangedFor(nameof(WriteHostsCommand))]

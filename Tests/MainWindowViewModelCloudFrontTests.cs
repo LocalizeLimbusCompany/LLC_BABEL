@@ -10,6 +10,27 @@ using LLC_BABEL.ViewModels;
 
 internal static class MainWindowViewModelCloudFrontTests
 {
+    public static void StaleDialogCannotApplyDifferentSubscribedViewModel()
+    {
+        MainWindowViewModel captured = CreateViewModel();
+        MainWindowViewModel current = CreateViewModel();
+
+        TestAssert.Equal(
+            false,
+            MainWindowViewModel.CanApplyOptimizationDialog(captured, current, current),
+            "stale captured ViewModel");
+    }
+
+    public static void CurrentDialogCanApplySameViewModel()
+    {
+        MainWindowViewModel current = CreateViewModel();
+
+        TestAssert.Equal(
+            true,
+            MainWindowViewModel.CanApplyOptimizationDialog(current, current, current),
+            "current captured ViewModel");
+    }
+
     public static async Task TwoCloudFrontSuccessesAreDisplayedAndAppliedPerDomain()
     {
         var hosts = new RecordingHostsWriteService();
@@ -106,9 +127,9 @@ internal static class MainWindowViewModelCloudFrontTests
         };
 
         Task optimization = vm.OptimizeCommand.ExecuteAsync(null);
-        await cfst.Started.Task.WaitAsync(TimeSpan.FromSeconds(2));
+        cfst.Started.Task.WaitAsync(TimeSpan.FromSeconds(2)).GetAwaiter().GetResult();
         vm.CancelRunningOperation();
-        await optimization;
+        optimization.GetAwaiter().GetResult();
         Dispatcher.UIThread.RunJobs();
 
         TestAssert.Equal(false, vm.HasPendingHostsUpdate, "canceled pending update");
