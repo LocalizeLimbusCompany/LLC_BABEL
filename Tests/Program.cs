@@ -9,6 +9,14 @@ using Avalonia.Threading;
 using LLC_BABEL.Models;
 using LLC_BABEL.ViewModels;
 
+if (Array.Exists(
+    args,
+    arg => string.Equals(arg, "--live-cloudfront", StringComparison.Ordinal)))
+{
+    await CloudFrontLiveSmoke.RunAsync();
+    return;
+}
+
 await CloudFrontDnsCandidateProviderTests.AggregatesSourcesRoundRobinAndDeduplicates();
 await CloudFrontDnsCandidateProviderTests.DuplicateDoesNotConsumeSourceRoundRobinTurn();
 await CloudFrontDnsCandidateProviderTests.FiltersEachSourceBeforeRoundRobinMerge();
@@ -130,16 +138,9 @@ await HostsWriterTests.ForgedTargetCannotExpandManagedDomainWhitelist();
 HostsWriterTests.ServicesImplementContract();
 HostsWriterTests.ElevatedEntriesRoundTrip();
 HostsWriterTests.ElevatedEntryRejectsDomainOutsideResolvedTarget();
-await CloudFrontCandidateSelectorTests.SelectorSkipsUnusableCandidates();
-await CloudFrontCandidateSelectorTests.SelectorStopsAtCandidateLimit();
-await CloudFrontCandidateSelectorTests.SelectorSkipsCandidatesFromFailedCidr();
-await CloudFrontCandidateSelectorTests.SelectorDoesNotFilterLowLatencyByDefault();
-await CloudFrontCandidateSelectorTests.SelectorCanEnableMinimumLatencyFilter();
-CloudFrontCandidateSelectorTests.ParseResultsReturnsOrderedCandidates();
-CloudFrontCandidateSelectorTests.ProgressParsingUsesLastProgressInChunk();
-CloudFrontCandidateSelectorTests.CloudflareDownloadTestCountDefaultsToTwentyFive();
-CloudFrontCandidateSelectorTests.CloudFrontProbeClassificationRequiresRealSignals();
-CloudFrontCandidateSelectorTests.RegisterKillOnCancellationKillsProcessTree();
+CfstRunnerTests.ProgressParsingUsesLastProgressInChunk();
+CfstRunnerTests.CloudflareDownloadTestCountDefaultsToTwentyFive();
+CfstRunnerTests.RegisterKillOnCancellationKillsProcessTree();
 
 Console.WriteLine("All tests passed.");
 
@@ -156,8 +157,8 @@ internal static class MainWindowViewModelTests
         appendLog.Invoke(vm, new object[] { "first log entry" });
         Dispatcher.UIThread.RunJobs();
 
-        CloudFrontCandidateSelectorTests.AssertEqual(1, vm.Log.Count, "log entry count");
-        CloudFrontCandidateSelectorTests.AssertEqual("first log entry", vm.Log[0], "first log entry");
+        TestAssert.Equal(1, vm.Log.Count, "log entry count");
+        TestAssert.Equal("first log entry", vm.Log[0], "first log entry");
     }
 }
 
@@ -175,7 +176,7 @@ internal static class CdnTargetTests
 
         source[0] = "mutated.example";
 
-        CloudFrontCandidateSelectorTests.AssertEqual(
+        TestAssert.Equal(
             "original.example",
             target.Domains[0],
             "defensive domain copy");
@@ -185,7 +186,7 @@ internal static class CdnTargetTests
     {
         var domains = (ICollection<string>)CdnTarget.CloudFront.Domains;
 
-        CloudFrontCandidateSelectorTests.AssertEqual(
+        TestAssert.Equal(
             true,
             domains.IsReadOnly,
             "managed domains read-only collection");
@@ -209,12 +210,12 @@ internal static class HostsWriterTests
             });
 
             string text = await File.ReadAllTextAsync(hostsPath);
-            CloudFrontCandidateSelectorTests.AssertEqual(string.Empty, backup, "new hosts backup path");
-            CloudFrontCandidateSelectorTests.AssertContains(
+            TestAssert.Equal(string.Empty, backup, "new hosts backup path");
+            TestAssert.Contains(
                 text,
                 "18.65.25.42\twww.limbuscompanyapi.com",
                 "CloudFront www mapping");
-            CloudFrontCandidateSelectorTests.AssertContains(
+            TestAssert.Contains(
                 text,
                 "3.167.227.5\tnotice.limbuscompanyapi.com",
                 "CloudFront notice mapping");
@@ -248,11 +249,11 @@ internal static class HostsWriterTests
             });
 
             string text = await File.ReadAllTextAsync(hostsPath);
-            CloudFrontCandidateSelectorTests.AssertContains(
+            TestAssert.Contains(
                 text,
                 "18.65.25.42\twww.limbuscompanyapi.com",
                 "retained www mapping");
-            CloudFrontCandidateSelectorTests.AssertDoesNotContain(
+            TestAssert.DoesNotContain(
                 text,
                 "notice.limbuscompanyapi.com",
                 "omitted notice mapping");
@@ -282,12 +283,12 @@ internal static class HostsWriterTests
             string backup = await writer.UpdateAsync(Array.Empty<HostMapping>());
 
             string text = await File.ReadAllTextAsync(hostsPath);
-            CloudFrontCandidateSelectorTests.AssertEqual(writer.BackupPath, backup, "cleanup backup path");
-            CloudFrontCandidateSelectorTests.AssertDoesNotContain(
+            TestAssert.Equal(writer.BackupPath, backup, "cleanup backup path");
+            TestAssert.DoesNotContain(
                 text,
                 CdnTarget.CloudFront.StartMarker,
                 "removed CloudFront block");
-            CloudFrontCandidateSelectorTests.AssertContains(
+            TestAssert.Contains(
                 text,
                 "127.0.0.1 localhost\r\n192.0.2.10 unmanaged.example",
                 "unmanaged lines preserved around removed block");
@@ -313,7 +314,7 @@ internal static class HostsWriterTests
 
             string backup = await writer.UpdateAsync(Array.Empty<HostMapping>());
 
-            CloudFrontCandidateSelectorTests.AssertEqual(string.Empty, backup, "no-op backup path");
+            TestAssert.Equal(string.Empty, backup, "no-op backup path");
             AssertBytesEqual(original, await File.ReadAllBytesAsync(hostsPath), "no-op hosts bytes");
             AssertBytesEqual(existingBackup, await File.ReadAllBytesAsync(backupPath), "no-op backup bytes");
         }
@@ -391,7 +392,7 @@ internal static class HostsWriterTests
                 "192.0.2.10 unmanaged.example",
                 string.Empty,
             });
-            CloudFrontCandidateSelectorTests.AssertEqual(
+            TestAssert.Equal(
                 expected,
                 await File.ReadAllTextAsync(hostsPath),
                 "unmanaged text and order");
@@ -421,7 +422,7 @@ internal static class HostsWriterTests
                 new HostMapping(CdnTarget.CloudFront, "www.limbuscompanyapi.com", "18.65.25.42"),
             });
 
-            CloudFrontCandidateSelectorTests.AssertEqual(writer.BackupPath, backup, "existing hosts backup path");
+            TestAssert.Equal(writer.BackupPath, backup, "existing hosts backup path");
             AssertBytesEqual(original, await File.ReadAllBytesAsync(backup), "exact pre-update backup bytes");
         }
         finally
@@ -440,9 +441,9 @@ internal static class HostsWriterTests
 
             string backup = await writer.UpdateAsync(Array.Empty<HostMapping>());
 
-            CloudFrontCandidateSelectorTests.AssertEqual(string.Empty, backup, "missing hosts no-op backup path");
-            CloudFrontCandidateSelectorTests.AssertEqual(false, File.Exists(hostsPath), "missing hosts created");
-            CloudFrontCandidateSelectorTests.AssertEqual(false, File.Exists(writer.BackupPath), "fake backup created");
+            TestAssert.Equal(string.Empty, backup, "missing hosts no-op backup path");
+            TestAssert.Equal(false, File.Exists(hostsPath), "missing hosts created");
+            TestAssert.Equal(false, File.Exists(writer.BackupPath), "fake backup created");
         }
         finally
         {
@@ -463,10 +464,10 @@ internal static class HostsWriterTests
                 new HostMapping(CdnTarget.CloudFront, "www.limbuscompanyapi.com", "18.65.25.42"),
             });
 
-            CloudFrontCandidateSelectorTests.AssertEqual(string.Empty, backup, "new hosts backup path");
-            CloudFrontCandidateSelectorTests.AssertEqual(true, File.Exists(hostsPath), "new hosts created");
-            CloudFrontCandidateSelectorTests.AssertEqual(false, File.Exists(writer.BackupPath), "fake backup created");
-            CloudFrontCandidateSelectorTests.AssertContains(
+            TestAssert.Equal(string.Empty, backup, "new hosts backup path");
+            TestAssert.Equal(true, File.Exists(hostsPath), "new hosts created");
+            TestAssert.Equal(false, File.Exists(writer.BackupPath), "fake backup created");
+            TestAssert.Contains(
                 await File.ReadAllTextAsync(hostsPath),
                 "18.65.25.42\twww.limbuscompanyapi.com",
                 "new hosts mapping");
@@ -501,10 +502,10 @@ internal static class HostsWriterTests
                 "3.167.227.5\tnotice.limbuscompanyapi.com",
                 CdnTarget.CloudFront.EndMarker,
             });
-            CloudFrontCandidateSelectorTests.AssertContains(text, expectedBlock, "canonical domain order");
-            CloudFrontCandidateSelectorTests.AssertDoesNotContain(text, "18.65.25.41", "superseded www IP");
-            CloudFrontCandidateSelectorTests.AssertDoesNotContain(text, "3.167.227.4", "superseded notice IP");
-            CloudFrontCandidateSelectorTests.AssertDoesNotContain(text, "NOTICE.LIMBUSCOMPANYAPI.COM", "non-canonical domain casing");
+            TestAssert.Contains(text, expectedBlock, "canonical domain order");
+            TestAssert.DoesNotContain(text, "18.65.25.41", "superseded www IP");
+            TestAssert.DoesNotContain(text, "3.167.227.4", "superseded notice IP");
+            TestAssert.DoesNotContain(text, "NOTICE.LIMBUSCOMPANYAPI.COM", "non-canonical domain casing");
         }
         finally
         {
@@ -556,8 +557,8 @@ internal static class HostsWriterTests
         IHostsWriteService writerService = writer;
         IHostsWriteService elevatorService = new HostsWriteElevator(writer);
 
-        CloudFrontCandidateSelectorTests.AssertEqual(writer, writerService, "writer service contract");
-        CloudFrontCandidateSelectorTests.AssertEqual(
+        TestAssert.Equal(writer, writerService, "writer service contract");
+        TestAssert.Equal(
             typeof(HostsWriteElevator),
             elevatorService.GetType(),
             "elevator service contract");
@@ -573,12 +574,12 @@ internal static class HostsWriterTests
         HostsWriteEntry entry = HostsWriteElevator.ToEntry(mapping);
         HostMapping roundTrip = HostsWriteElevator.FromEntry(entry);
 
-        CloudFrontCandidateSelectorTests.AssertEqual("AMAZON", entry.Tag, "elevated tag");
-        CloudFrontCandidateSelectorTests.AssertEqual(mapping.Domain, entry.Domain, "elevated domain");
-        CloudFrontCandidateSelectorTests.AssertEqual(mapping.Ip, entry.Ip, "elevated IP");
-        CloudFrontCandidateSelectorTests.AssertEqual(CdnTarget.CloudFront, roundTrip.Target, "round-trip target");
-        CloudFrontCandidateSelectorTests.AssertEqual(mapping.Domain, roundTrip.Domain, "round-trip domain");
-        CloudFrontCandidateSelectorTests.AssertEqual(mapping.Ip, roundTrip.Ip, "round-trip IP");
+        TestAssert.Equal("AMAZON", entry.Tag, "elevated tag");
+        TestAssert.Equal(mapping.Domain, entry.Domain, "elevated domain");
+        TestAssert.Equal(mapping.Ip, entry.Ip, "elevated IP");
+        TestAssert.Equal(CdnTarget.CloudFront, roundTrip.Target, "round-trip target");
+        TestAssert.Equal(mapping.Domain, roundTrip.Domain, "round-trip domain");
+        TestAssert.Equal(mapping.Ip, roundTrip.Ip, "round-trip IP");
     }
 
     public static void ElevatedEntryRejectsDomainOutsideResolvedTarget()
@@ -651,9 +652,9 @@ internal static class HostsWriterTests
 
     private static void AssertBytesEqual(IReadOnlyList<byte> expected, IReadOnlyList<byte> actual, string name)
     {
-        CloudFrontCandidateSelectorTests.AssertEqual(expected.Count, actual.Count, $"{name} length");
+        TestAssert.Equal(expected.Count, actual.Count, $"{name} length");
         for (int i = 0; i < expected.Count; i++)
-            CloudFrontCandidateSelectorTests.AssertEqual(expected[i], actual[i], $"{name}[{i}]");
+            TestAssert.Equal(expected[i], actual[i], $"{name}[{i}]");
     }
 
     private static string NewHostsPath() =>
@@ -677,260 +678,34 @@ internal static class HostsWriterTests
     }
 }
 
-internal static class CloudFrontCandidateSelectorTests
+internal static class CfstRunnerTests
 {
-    public static async Task SelectorSkipsUnusableCandidates()
-    {
-        var candidates = new[]
-        {
-            Candidate("198.51.100.1", 220),
-            Candidate("198.51.100.2", 230),
-            Candidate("198.51.100.3", 240),
-        };
-        var checkedIps = new List<string>();
-
-        CfstResult? selected = await CloudFrontCandidateSelector.SelectFirstUsableAsync(
-            candidates,
-            async (candidate, _) =>
-            {
-                await Task.Yield();
-                checkedIps.Add(candidate.Ip);
-                return candidate.Ip == "198.51.100.2";
-            },
-            maxCandidates: 10,
-            log: null,
-            CancellationToken.None);
-
-        AssertEqual("198.51.100.2", selected?.Ip, "selected IP");
-        AssertSequence(
-            new[] { "198.51.100.1", "198.51.100.2" },
-            checkedIps,
-            "validated IP order");
-    }
-
-    public static async Task SelectorStopsAtCandidateLimit()
-    {
-        var candidates = new[]
-        {
-            Candidate("198.51.100.1", 220),
-            Candidate("198.51.100.2", 230),
-            Candidate("198.51.100.3", 240),
-        };
-        var checkedIps = new List<string>();
-
-        CfstResult? selected = await CloudFrontCandidateSelector.SelectFirstUsableAsync(
-            candidates,
-            async (candidate, _) =>
-            {
-                await Task.Yield();
-                checkedIps.Add(candidate.Ip);
-                return candidate.Ip == "198.51.100.3";
-            },
-            maxCandidates: 2,
-            log: null,
-            CancellationToken.None);
-
-        AssertEqual(null, selected?.Ip, "selected IP");
-        AssertSequence(
-            new[] { "198.51.100.1", "198.51.100.2" },
-            checkedIps,
-            "validated IP order");
-    }
-
-    public static async Task SelectorSkipsCandidatesFromFailedCidr()
-    {
-        var candidates = new[]
-        {
-            Candidate("13.32.0.10", 220, "13.32.0.0/15"),
-            Candidate("13.32.0.20", 221, "13.32.0.0/15"),
-            Candidate("18.172.49.162", 250, "18.172.0.0/15"),
-        };
-        var checkedIps = new List<string>();
-
-        CfstResult? selected = await CloudFrontCandidateSelector.SelectFirstUsableAsync(
-            candidates,
-            async (candidate, _) =>
-            {
-                await Task.Yield();
-                checkedIps.Add(candidate.Ip);
-                return candidate.Ip == "18.172.49.162";
-            },
-            maxCandidates: 10,
-            log: null,
-            CancellationToken.None);
-
-        AssertEqual("18.172.49.162", selected?.Ip, "selected IP");
-        AssertSequence(
-            new[] { "13.32.0.10", "18.172.49.162" },
-            checkedIps,
-            "validated IP order");
-    }
-
-    public static async Task SelectorDoesNotFilterLowLatencyByDefault()
-    {
-        var candidates = new[]
-        {
-            Candidate("13.32.0.10", 150, "13.32.0.0/15"),
-            Candidate("18.172.49.162", 250, "18.172.0.0/15"),
-        };
-        var checkedIps = new List<string>();
-
-        CfstResult? selected = await CloudFrontCandidateSelector.SelectFirstUsableAsync(
-            candidates,
-            async (candidate, _) =>
-            {
-                await Task.Yield();
-                checkedIps.Add(candidate.Ip);
-                return true;
-            },
-            maxCandidates: 10,
-            log: null,
-            CancellationToken.None);
-
-        AssertEqual("13.32.0.10", selected?.Ip, "selected IP");
-        AssertSequence(
-            new[] { "13.32.0.10" },
-            checkedIps,
-            "validated IP order");
-    }
-
-    public static async Task SelectorCanEnableMinimumLatencyFilter()
-    {
-        var candidates = new[]
-        {
-            Candidate("52.82.132.7", 24, "52.82.128.0/20"),
-            Candidate("13.32.0.10", 150, "13.32.0.0/15"),
-            Candidate("18.172.49.162", 250, "18.172.0.0/15"),
-        };
-        var checkedIps = new List<string>();
-
-        CfstResult? selected = await CloudFrontCandidateSelector.SelectFirstUsableAsync(
-            candidates,
-            async (candidate, _) =>
-            {
-                await Task.Yield();
-                checkedIps.Add(candidate.Ip);
-                return true;
-            },
-            maxCandidates: 10,
-            log: null,
-            CancellationToken.None,
-            filterLowLatency: true);
-
-        AssertEqual("18.172.49.162", selected?.Ip, "selected IP");
-        AssertSequence(
-            new[] { "18.172.49.162" },
-            checkedIps,
-            "validated IP order");
-    }
-
-    public static void ParseResultsReturnsOrderedCandidates()
-    {
-        string csvPath = Path.Combine(Path.GetTempPath(), $"cfst-result-{Guid.NewGuid():N}.csv");
-        File.WriteAllLines(csvPath, new[]
-        {
-            "IP 地址,已发送,已接收,丢包率,平均延迟,下载速度(MB/s),地区码",
-            "52.82.132.7,2,2,0.00,23.68,0.00,N/A",
-            "180.163.57.14,2,2,0.00,24.81,0.00,N/A",
-        });
-
-        try
-        {
-            IReadOnlyList<CfstResult> results = CfstRunner.ParseResults(csvPath, log: null);
-
-            AssertEqual(2, results.Count, "result count");
-            AssertEqual("52.82.132.7", results[0].Ip, "first IP");
-            AssertEqual(23.68, results[0].AvgLatencyMs, "first latency");
-            AssertEqual("180.163.57.14", results[1].Ip, "second IP");
-        }
-        finally
-        {
-            File.Delete(csvPath);
-        }
-    }
-
     public static void ProgressParsingUsesLastProgressInChunk()
     {
         string output = "0 / 2 [____] 可用: 0   2 / 2 [----] 可用: 1  ";
 
         bool parsed = CfstRunner.TryParseProgress(output, out CfstProgress progress);
 
-        AssertEqual(true, parsed, "progress parsed");
-        AssertEqual(2, progress.Current, "progress current");
-        AssertEqual(2, progress.Total, "progress total");
+        TestAssert.Equal(true, parsed, "progress parsed");
+        TestAssert.Equal(2, progress.Current, "progress current");
+        TestAssert.Equal(2, progress.Total, "progress total");
     }
 
     public static void CloudflareDownloadTestCountDefaultsToTwentyFive()
     {
         string args = CfstRunner.BuildCloudflareArguments("https://example.test/file", "result.csv");
 
-        AssertEqual(true, args.Contains("-dn 25", StringComparison.Ordinal), "download count argument");
-    }
-
-    public static void CloudFrontProbeClassificationRequiresRealSignals()
-    {
-        AssertEqual(
+        TestAssert.Equal(
             true,
-            CloudFrontIpValidator.IsNoticeResponseUsable(200, "{\"latestUpdateDate\":\"x\",\"noticeDetailList\":[]}"),
-            "notice JSON is usable");
-        AssertEqual(
-            false,
-            CloudFrontIpValidator.IsNoticeResponseUsable(400, string.Empty),
-            "notice 400 is not usable");
-        AssertEqual(
-            true,
-            CloudFrontIpValidator.IsApiGatewayResponseUsable(400, hasApiGatewayHeader: true),
-            "API Gateway 400 means API reached");
-        AssertEqual(
-            false,
-            CloudFrontIpValidator.IsApiGatewayResponseUsable(400, hasApiGatewayHeader: false),
-            "plain 400 is not usable");
+            args.Contains("-dn 25", StringComparison.Ordinal),
+            "download count argument");
     }
 
     public static void RegisterKillOnCancellationKillsProcessTree()
     {
-        AssertEqual(
+        TestAssert.Equal(
             true,
             ProcessTermination.KillProcessTreeOnCancellation,
             "process tree cancellation is enabled");
-    }
-
-    private static CfstResult Candidate(string ip, double latencyMs, string? sourceCidr = null) => new()
-    {
-        Ip = ip,
-        SourceCidr = sourceCidr,
-        AvgLatencyMs = latencyMs,
-        DownloadMbps = 0,
-        LossRate = 0,
-    };
-
-    public static void AssertEqual<T>(T expected, T actual, string name)
-    {
-        if (!EqualityComparer<T>.Default.Equals(expected, actual))
-            throw new InvalidOperationException($"{name}: expected {expected}, got {actual}");
-    }
-
-    public static void AssertContains(string text, string expected, string name)
-    {
-        if (!text.Contains(expected, StringComparison.Ordinal))
-            throw new InvalidOperationException($"{name}: expected text to contain {expected}");
-    }
-
-    public static void AssertDoesNotContain(string text, string unexpected, string name)
-    {
-        if (text.Contains(unexpected, StringComparison.Ordinal))
-            throw new InvalidOperationException($"{name}: expected text not to contain {unexpected}");
-    }
-
-    private static void AssertSequence<T>(IReadOnlyList<T> expected, IReadOnlyList<T> actual, string name)
-    {
-        if (expected.Count != actual.Count)
-            throw new InvalidOperationException($"{name}: expected {expected.Count} items, got {actual.Count}");
-
-        for (int i = 0; i < expected.Count; i++)
-        {
-            if (!EqualityComparer<T>.Default.Equals(expected[i], actual[i]))
-                throw new InvalidOperationException($"{name}[{i}]: expected {expected[i]}, got {actual[i]}");
-        }
     }
 }

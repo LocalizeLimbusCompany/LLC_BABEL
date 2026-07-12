@@ -2,7 +2,6 @@ using System;
 using System.Diagnostics;
 using System.Globalization;
 using System.IO;
-using System.Collections.Generic;
 using System.Text;
 using System.Text.RegularExpressions;
 using System.Threading;
@@ -16,7 +15,6 @@ namespace LLC_BABEL.Models
     public sealed class CfstResult
     {
         public required string Ip { get; init; }
-        public string? SourceCidr { get; init; }
         public double AvgLatencyMs { get; init; }
         public double DownloadMbps { get; init; }
         public double LossRate { get; init; }
@@ -46,7 +44,6 @@ namespace LLC_BABEL.Models
         private static readonly Regex ProgressRegex = new(@"(?<current>\d+)\s*/\s*(?<total>\d+)", RegexOptions.Compiled);
         private readonly string _cfstDir;
         private readonly string _cfstExe;
-        private string? _lastCloudFrontResultPath;
 
         /// <summary>
         /// CFST 默认测速地址。CF 段做下载测速时用它（挂在 Cloudflare 上，连得通）；
@@ -61,8 +58,6 @@ namespace LLC_BABEL.Models
         }
 
         public string CfstDirectory => _cfstDir;
-
-        public string? LastCloudFrontResultPath => _lastCloudFrontResultPath;
 
         /// <summary>
         /// 对 Cloudflare 自带 ip.txt 做下载测速，取下载速度最快的 IP。
@@ -80,33 +75,6 @@ namespace LLC_BABEL.Models
 
         public static string BuildCloudflareArguments(string testUrl, string outFile) =>
             $"-f \"ip.txt\" -url \"{testUrl}\" -t 2 -dn 25 -dt 5 -p 0 -o \"{outFile}\"";
-
-        /// <summary>
-        /// 对给定的 CloudFront IP 段文件做纯延迟测速（-dd，TCPing），取延迟最低的 IP。
-        /// </summary>
-        public Task<CfstResult?> RunCloudFrontAsync(
-            string ipFileName,
-            Action<string>? log = null,
-            Action<CfstProgress>? progress = null,
-            CancellationToken ct = default)
-        {
-            string outFile = Path.Combine(_cfstDir, "result_amazon.csv");
-            _lastCloudFrontResultPath = outFile;
-            // -dd 禁用下载测速，结果按延迟升序排序；纯 TCPing 不依赖 -url。
-            string args =
-                $"-f \"{ipFileName}\" -dd -t 2 -p 0 -o \"{outFile}\"";
-            return RunAsync(args, outFile, log, progress, ct);
-        }
-
-        /// <summary>
-        /// 把 CIDR 段写入 CFST 目录下的文件，供 -f 使用。返回文件名（相对 CFST 目录）。
-        /// </summary>
-        public async Task<string> WriteIpFileAsync(string fileName, System.Collections.Generic.IEnumerable<string> cidrs, CancellationToken ct = default)
-        {
-            string path = Path.Combine(_cfstDir, fileName);
-            await File.WriteAllLinesAsync(path, cidrs, ct).ConfigureAwait(false);
-            return fileName;
-        }
 
         private async Task<CfstResult?> RunAsync(
             string arguments,
@@ -159,23 +127,6 @@ namespace LLC_BABEL.Models
             }
 
             return ParseFirstResult(outFile, log);
-        }
-
-        public static IReadOnlyList<CfstResult> ParseResults(string csvPath, Action<string>? log)
-        {
-            var results = new List<CfstResult>();
-
-            using var reader = new StreamReader(csvPath);
-            _ = reader.ReadLine(); // 跳过表头
-
-            string? line;
-            while ((line = reader.ReadLine()) is not null)
-            {
-                if (TryParseResultLine(line, out CfstResult result, log))
-                    results.Add(result);
-            }
-
-            return results;
         }
 
         private static async Task ReadOutputAsync(
